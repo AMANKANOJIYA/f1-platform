@@ -1,0 +1,39 @@
+include .env
+export
+
+.PHONY: help up down down-clean logs ps psql redis-cli restart
+
+help:
+	@echo "Available targets:"
+	@echo "  make up         - start services in detached mode"
+	@echo "  make down       - stop services (volumes preserved)"
+	@echo "  make down-clean - stop services and remove volumes (DESTRUCTIVE)"
+	@echo "  make logs       - tail logs from all services"
+	@echo "  make ps         - show service status"
+	@echo "  make psql       - open psql shell"
+	@echo "  make redis-cli  - open redis-cli shell"
+	@echo "  make restart    - restart all services"
+
+up:
+	docker compose up -d
+
+down:
+	docker compose down
+
+down-clean:
+	docker compose down --volumes --remove-orphans
+
+logs:
+	docker compose logs -f
+
+ps:
+	docker compose ps
+
+psql:
+	docker compose exec postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
+
+redis-cli:
+	docker compose exec redis redis-cli
+
+restart:
+	docker compose restart
