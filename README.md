@@ -103,6 +103,24 @@ f1-platform/
 
 ---
 
+## Quick start
+
+```bash
+cp .env.example .env
+docker compose up -d
+make bootstrap
+```
+
+Verify: `make psql` then `SELECT COUNT(*) FROM stats.drivers;` should return ~865.
+
+## Reset database
+
+`make reset` — wipes volumes, rebuilds schema, re-loads data.
+
+## Re-import after race weekends
+
+`make bootstrap` is idempotent. Safe to re-run; picks up new races, updates corrected rows.
+
 ## License
 
 Personal learning project. No license specified.

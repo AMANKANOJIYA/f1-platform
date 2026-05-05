@@ -239,9 +239,9 @@ CREATE TABLE stats.results (
 
     CONSTRAINT results_pk PRIMARY KEY (race_id, driver_id),
 
-    CONSTRAINT results_grid_sane             CHECK (grid >= 0 AND grid <= 30),
-    CONSTRAINT results_position_sane         CHECK (position       IS NULL OR (position       BETWEEN 1 AND 30)),
-    CONSTRAINT results_position_order_sane   CHECK (position_order BETWEEN 1 AND 30),
+    CONSTRAINT results_grid_sane             CHECK (grid >= 0 AND grid <= 50),
+    CONSTRAINT results_position_sane         CHECK (position       IS NULL OR (position       BETWEEN 1 AND 50)),
+    CONSTRAINT results_position_order_sane   CHECK (position_order BETWEEN 1 AND 50),
     CONSTRAINT results_points_nonneg         CHECK (points >= 0),
     CONSTRAINT results_laps_nonneg           CHECK (laps_completed >= 0),
 
@@ -291,7 +291,7 @@ CREATE TABLE stats.qualifying (
     CONSTRAINT qualifying_pk PRIMARY KEY (race_id, driver_id),
 
     CONSTRAINT qualifying_position_sane
-        CHECK (position IS NULL OR (position BETWEEN 1 AND 30)),
+        CHECK (position IS NULL OR (position BETWEEN 1 AND 50)),
 
     CONSTRAINT qualifying_race_fk
         FOREIGN KEY (race_id)   REFERENCES stats.races(race_id)

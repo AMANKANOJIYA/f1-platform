@@ -1,7 +1,7 @@
 include .env
 export
 
-.PHONY: help up down down-clean logs ps psql redis-cli restart
+.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset
 
 help:
 	@echo "Available targets:"
@@ -13,6 +13,8 @@ help:
 	@echo "  make psql       - open psql shell"
 	@echo "  make redis-cli  - open redis-cli shell"
 	@echo "  make restart    - restart all services"
+	@echo "  make bootstrap  - run data ingestion bootstrap (one-time setup)"
+	@echo "  make reset      - reset environment (down with volumes + up + bootstrap
 
 up:
 	docker compose up -d
@@ -37,3 +39,10 @@ redis-cli:
 
 restart:
 	docker compose restart
+
+
+bootstrap:
+	docker compose run --rm pipelines python -m jobs.ingestion.bootstrap_kaggle
+
+reset:
+	docker compose down -v && docker compose up -d && sleep 5 && $(MAKE) bootstrap
