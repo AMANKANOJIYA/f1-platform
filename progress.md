@@ -6,10 +6,10 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M1 — Stats Service + Frontend (Bootstrap loader complete; Stats Service FastAPI next)
-**Active service:** Stats Service (FastAPI phase)
-**Last session date:** 2026-05-04
-**Next action:** Build `services/stats/` FastAPI scaffolding — `GET /drivers`, `GET /drivers/{id}`, `GET /races/{season}`, `GET /races/{race_id}/results`, `GET /drivers/{id}/results` — with Redis caching layer.
+**Active milestone:** M1 — Stats Service + Frontend (Stats Service complete; Frontend next)
+**Active service:** Frontend (React + Vite + Tailwind)
+**Last session date:** 2026-05-05
+**Next action:** Build minimal React + Vite frontend — driver list, driver profile, race results pages.
 
 ---
 
@@ -60,12 +60,15 @@
 - [x] Spot-check SQL confirmed: Hamilton 2008 British GP (`2008_09`), position=1 ✓
 - [x] Idempotency verified: second run produces identical row counts, no duplicates
 
-**Stats Service phase**
+**Stats Service phase — COMPLETE (2026-05-05 session)**
 
-- [ ] FastAPI scaffolding for `services/stats/`
-- [ ] Endpoints: `GET /drivers`, `GET /drivers/{id}`, `GET /races/{season}`, `GET /races/{race_id}/results`, `GET /drivers/{id}/results`
-- [ ] Redis caching layer (3-tier cache strategy per ADR §10)
-- [ ] EXPLAIN ANALYZE every query, confirm indexes used
+- [x] FastAPI scaffolding for `services/stats/`
+- [x] Endpoints: `GET /drivers`, `GET /drivers/{id}`, `GET /races/{season}`, `GET /races/{race_id}/results`, `GET /drivers/{id}/results`
+- [x] Redis caching layer — `cached_or_compute(key, ttl, fn)` helper; 28x speedup on cache hit measured
+- [x] EXPLAIN ANALYZE all 8 queries — outputs in `docs/m1-query-plans.md`; all using indexes, no Seq Scan on large tables
+- [x] 23 integration + unit tests passing (15 endpoint tests + 8 cache/TTL unit tests)
+- [x] Canonical spot-check: Hamilton 2008 British GP = position 1 ✓
+- [x] `docker compose up -d stats` works; `/docs` renders; `make stats-logs` target added
 
 **Frontend phase**
 
@@ -111,6 +114,21 @@
 
 ---
 
+## 📚 Concepts Learned This Session
+
+### Session 4 — 2026-05-05 (Stats Service)
+
+- **Handbook §10 — Three-layer caching**: Redis as application cache with `cached_or_compute(key, ttl, fn)` helper. Cache miss calls DB; cache hit is pure Redis (28x faster in measurement). TTLs differentiated by data staleness: 3600s current season, 86400s historical.
+- **asyncpg connection pool + FastAPI Depends pattern**: Pool created once at startup via `asyncpg.create_pool()`. `get_db()` is an async generator that yields a borrowed connection via `async with pool.acquire()`. FastAPI's `Depends(get_db)` injects the connection per-request; the generator's `yield` suspends during the request body and auto-returns the connection on completion or exception — no leaks possible.
+- **cached_or_compute contract**: `compute_fn` is a zero-arg async callable (usually a lambda capturing `conn`). Returns `None` to signal "not found" — None is deliberately NOT cached, so 404s don't mask later data corrections. All non-None results are JSON-serialized with `default=str` to handle asyncpg's Decimal and date types.
+- **status_codes startup loader**: 140-row lookup table loaded once into `dict[int, str]` at startup. Routes call `get_status_text(status_id)` — O(1) dict lookup, ~100 ns, no per-request JOIN. This eliminates the most common JOIN in results queries.
+- **EXPLAIN ANALYZE methodology**: All 5 endpoints → 8 queries. `idx_results_driver` and `races_season_round_unique` confirmed used. Only Seq Scans are on reference tables ≤1171 rows (correct — smaller than index overhead threshold). Plans saved to `docs/m1-query-plans.md`.
+- **pytest-asyncio + ASGI lifespan gotcha**: `httpx.ASGITransport` only handles `http` scope — it does NOT send lifespan startup events. Solution: manually call `init_pool()`, `init_redis()`, etc. in the test fixture rather than relying on lifespan. This gotcha is NOT in the handbook.
+- **Handbook §39 — FKs not auto-indexed**: Confirmed in practice — `idx_results_driver` was the explicit index that made the career-results query use a Bitmap Index Scan instead of Seq Scan on results (27k rows).
+- **Cache key convention** (§11): `stats:<entity>:<id>:<aspect>` with params sorted alphabetically. Enables wildcard invalidation. Race-ID's season parsed directly from the ID string (`"2008_09"` → 2008) so TTL is computed without a DB round-trip.
+
+---
+
 ## 🧠 Decisions Made During Build
 
 | Date       | Decision                                                                                           | Why                                                                                                                                                                                                                                    |
@@ -133,6 +151,9 @@
 | 2026-05-04 | asyncpg requires datetime.date / datetime.time objects, not ISO strings                            | \_date() and \_time() helpers convert source data to Python date/time objects before executemany; ISO strings fail silently                                                                                                            |
 | 2026-05-04 | Loader reports attempted inserts, not unique DB rows                                               | 27,326 logged by loader vs 27,235 in DB: 91 duplicate (raceId, driverId) pairs in source CSV; upsert picks the last value                                                                                                              |
 | 2026-05-04 | Sprint results: separate table `stats.sprint_results`, populated in M2                             | Sprint races have different points scale, no fastest-lap point, different parc fermé rules; semantic separation prevents silent wrong-answer bugs in career queries; source CSV is already separate; GP-only is dominant query pattern |
+| 2026-05-05 | `httpx.ASGITransport` does not trigger ASGI lifespan in tests                                       | Only sends `http` scope; manually initialize pool/redis/status_codes/current_season in test fixture |
+| 2026-05-05 | status_codes loaded into `dict[int, str]` at startup, not joined per request                         | 140-row table that never changes mid-run; startup load eliminates the most common JOIN on results queries; O(1) lookup per result row |
+| 2026-05-05 | TTL differentiated by season: 3600s current, 86400s past                                            | Current-season data can change (race in progress, corrections); historical data is immutable; parsed from race_id string, no extra DB round-trip                             | Sprint races have different points scale, no fastest-lap point, different parc fermé rules; semantic separation prevents silent wrong-answer bugs in career queries; source CSV is already separate; GP-only is dominant query pattern |
 
 ---
 
@@ -143,6 +164,11 @@
 ---
 
 ## 🐛 Known Issues / Gotchas
+
+- **`httpx.ASGITransport` does NOT trigger ASGI lifespan**: Only sends `http` scope events. In tests, manually call `db.init_pool()`, `cache.init_redis()`, etc. instead of relying on FastAPI's lifespan. This affects all services tested with `httpx.AsyncClient`.
+- **pytest-asyncio 1.3.0 cross-scope event loop issue**: Session-scoped async fixtures and function-scoped tests run in different event loops. asyncio-bound objects (Redis client, asyncpg pool) created in the session loop cannot be used from a function loop. Solution: use function-scoped fixtures and keep all async resources in the same loop as the test.
+
+
 
 - **Ergast `time` column for non-winners is messy text** — `'+12.345'` (gap as duration), `'+1 Lap'` (laps down), or `null`. Bootstrap loader stores raw `time_text` verbatim and skips parsing into `gap_to_winner_ms` / `laps_down`; that parsing logic moves to M2 ingestion service.
 - **Kaggle `lng` vs Ergast `long`** — Kaggle CSV uses `lng` for longitude; our schema follows Kaggle naming.
