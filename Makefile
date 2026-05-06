@@ -1,7 +1,7 @@
 include .env
 export
 
-.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test
+.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test frontend frontend-install frontend-build frontend-logs
 
 help:
 	@echo "Available targets:"
@@ -17,6 +17,10 @@ help:
 	@echo "  make reset           - reset environment (down with volumes + up + bootstrap)"
 	@echo "  make stats-logs      - tail stats service logs"
 	@echo "  make test SERVICE=stats - run tests for a service"
+	@echo "  make frontend        - start frontend development server"
+	@echo "  make frontend-install - install frontend dependencies"
+	@echo "  make frontend-build   - build frontend for production"
+	@echo "  make frontend-logs    - tail frontend service logs"
 
 up:
 	docker compose up -d
@@ -60,3 +64,15 @@ test:
 		-e POSTGRES_DB=$(POSTGRES_DB) \
 		-e REDIS_URL=redis://redis:6379/0 \
 		$(SERVICE) pytest tests/ -v
+
+frontend:
+	cd frontend && npm run dev
+
+frontend-install:
+	cd frontend && npm install
+
+frontend-build:
+	cd frontend && npm run build
+
+frontend-logs:
+	docker compose logs -f frontend

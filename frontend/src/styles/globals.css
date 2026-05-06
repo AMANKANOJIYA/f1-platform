@@ -1,0 +1,54 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-bg:        #0F0F14;
+  --color-surface:   #1A1A22;
+  --color-surface-2: #242430;
+  --color-border:    #2E2E3A;
+  --color-text:      #FFFFFF;
+  --color-muted:     #8A8A95;
+  --color-primary:   #E10600;
+  --color-fastest:   #C300FF;
+  --color-personal:  #00D32C;
+  --color-yellow:    #FFD600;
+  --color-red-flag:  #FF3D00;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-text);
+  }
+
+  /* Tabular nums everywhere numbers appear */
+  .font-mono,
+  [class*="tabular"] {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .timing-mono {
+    @apply font-mono tabular-nums text-right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .driver-code {
+    @apply font-display font-bold tracking-wide;
+  }
+
+  .glass {
+    @apply backdrop-blur-md;
+    background: linear-gradient(
+      135deg,
+      rgba(26, 26, 34, 0.85) 0%,
+      rgba(36, 36, 48, 0.75) 100%
+    );
+  }
+}

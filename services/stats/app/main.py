@@ -8,10 +8,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from loguru import logger
+from fastapi.middleware.cors import CORSMiddleware
+
 
 from . import cache, config, db
 from .api import drivers, races
 from .reference import status_codes as sc
+
 
 
 @asynccontextmanager
@@ -58,7 +61,6 @@ app = FastAPI(
 app.include_router(drivers.router)
 app.include_router(races.router)
 
-
 # ---------------------------------------------------------------------------
 # Request logging middleware
 # ---------------------------------------------------------------------------
@@ -96,3 +98,14 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         status_code=500,
         content={"detail": "Internal server error", "request_id": request_id},
     )
+
+
+# CORSMiddleware must be added last so it wraps the entire stack and handles
+# OPTIONS preflight requests before anything else touches them.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
