@@ -1,7 +1,7 @@
 include .env
 export
 
-.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test frontend frontend-install frontend-build frontend-logs
+.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade
 
 help:
 	@echo "Available targets:"
@@ -21,6 +21,13 @@ help:
 	@echo "  make frontend-install - install frontend dependencies"
 	@echo "  make frontend-build   - build frontend for production"
 	@echo "  make frontend-logs    - tail frontend service logs"
+	@echo "  make pipelines-logs  - tail pipelines service logs"
+	@echo "  make pipelines-trigger JOB=weekly_kaggle_refresh - trigger a job"
+	@echo "  make pipelines-trigger JOB=post_race_fastf1_ingestion RACE=2024_22"
+	@echo "  make pipelines-trigger JOB=backfill_fastf1_historical SEASON=2018"
+	@echo "  make alembic-revision MSG='describe change' - create new migration"
+	@echo "  make alembic-upgrade  - apply pending migrations"
+	@echo "  make alembic-downgrade - roll back one migration"
 
 up:
 	docker compose up -d
@@ -64,6 +71,43 @@ test:
 		-e POSTGRES_DB=$(POSTGRES_DB) \
 		-e REDIS_URL=redis://redis:6379/0 \
 		$(SERVICE) pytest tests/ -v
+
+pipelines-logs:
+	docker compose logs -f pipelines
+
+# Trigger a single race ingestion (narrow trigger)
+pipelines-trigger-race:
+	@if [ -z "$(RACE)" ]; then echo "Usage: make pipelines-trigger-race RACE=2024_22"; exit 1; fi
+	curl -s -X POST http://localhost:8002/jobs/post_race_fastf1_ingestion/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{"race_id":"$(RACE)"}}' | python3 -m json.tool
+
+# Trigger a season backfill
+pipelines-trigger-season:
+	@if [ -z "$(SEASON)" ]; then echo "Usage: make pipelines-trigger-season SEASON=2018"; exit 1; fi
+	curl -s -X POST http://localhost:8002/jobs/backfill_fastf1_historical/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{"season":$(SEASON)}}' | python3 -m json.tool
+
+# Trigger a job with no params (Kaggle refresh)
+pipelines-trigger-job:
+	@if [ -z "$(JOB)" ]; then echo "Usage: make pipelines-trigger-job JOB=weekly_kaggle_refresh"; exit 1; fi
+	curl -s -X POST http://localhost:8002/jobs/$(JOB)/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{}}' | python3 -m json.tool
+
+alembic-revision:
+	cd services/pipelines && alembic revision -m "$(MSG)"
+
+alembic-upgrade:
+	cd services/pipelines && \
+		POSTGRES_DSN=postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:5432/$(POSTGRES_DB) \
+		alembic upgrade head
+
+alembic-downgrade:
+	cd services/pipelines && \
+		POSTGRES_DSN=postgresql://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:5432/$(POSTGRES_DB) \
+		alembic downgrade -1
 
 frontend:
 	cd frontend && npm run dev

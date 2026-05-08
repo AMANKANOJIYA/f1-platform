@@ -11,6 +11,9 @@ Prerequisites:
     - Postgres running (make up)
     - Schema applied: docker compose down -v && docker compose up -d
       (init.sql is mounted at /docker-entrypoint-initdb.d/01_init.sql)
+
+Refactored for M2: exposes async run(pool) so the APScheduler job can call it
+directly. main() is a thin CLI wrapper that creates its own pool.
 """
 
 from __future__ import annotations
@@ -21,7 +24,6 @@ import sys
 import tempfile
 import time
 import zipfile
-from datetime import date, time as time_type
 from pathlib import Path
 
 import asyncpg
@@ -29,6 +31,8 @@ import httpx
 import pandas as pd
 from dotenv import load_dotenv
 from loguru import logger
+
+from jobs.shared.parsers import _date, _float, _int, _str, _time, parse_lap_time_to_ms
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -74,101 +78,7 @@ EXPECTED_CSV_FILES = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Helper: lap-time string → integer milliseconds
-# ---------------------------------------------------------------------------
-def parse_lap_time_to_ms(value: str | None) -> int | None:
-    """
-    Parse a consistent lap/quali time string to integer milliseconds.
-
-    Accepted formats:
-      '1:23.456'  → 83_456 ms   (standard qualifying format)
-      '83.456'    → 83_456 ms   (seconds only, rare)
-
-    Returns None for empty, null, or unparseable input.
-
-    This is the ONLY time-string parsing done in M1.  The messy 'time' column
-    in results.csv ('+1 Lap', '+12.345') is intentionally left unparsed until M2.
-    """
-    if not value or not str(value).strip() or str(value).strip() in ("\\N", "NA", "nan"):
-        return None
-    s = str(value).strip()
-    try:
-        if ":" in s:
-            minutes_str, rest = s.split(":", 1)
-            total_ms = int(minutes_str) * 60_000 + round(float(rest) * 1000)
-        else:
-            total_ms = round(float(s) * 1000)
-        return total_ms if total_ms > 0 else None
-    except (ValueError, TypeError):
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Helper: build asyncpg DSN from env vars
-# ---------------------------------------------------------------------------
-def get_db_dsn() -> str:
-    host = os.environ.get("POSTGRES_HOST", "localhost")
-    port = os.environ.get("POSTGRES_PORT", "5432")
-    user = os.environ["POSTGRES_USER"]
-    password = os.environ["POSTGRES_PASSWORD"]
-    db = os.environ["POSTGRES_DB"]
-    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
-
-
-# ---------------------------------------------------------------------------
-# Helper: null-safe coerce for pandas NA / NaN / "\\N"
-# ---------------------------------------------------------------------------
-def _str(val) -> str | None:
-    if val is None or (isinstance(val, float) and val != val):
-        return None
-    s = str(val).strip()
-    return None if s in ("", "\\N", "NA", "nan", "NaN") else s
-
-
-def _int(val) -> int | None:
-    s = _str(val)
-    if s is None:
-        return None
-    try:
-        return int(float(s))
-    except (ValueError, TypeError):
-        return None
-
-
-def _float(val) -> float | None:
-    s = _str(val)
-    if s is None:
-        return None
-    try:
-        return float(s)
-    except (ValueError, TypeError):
-        return None
-
-
-def _date(val) -> date | None:
-    """Return datetime.date or None.  asyncpg requires date objects for DATE columns."""
-    s = _str(val)
-    if s is None:
-        return None
-    try:
-        return pd.to_datetime(s).date()
-    except Exception:
-        return None
-
-
-def _time(val) -> time_type | None:
-    """Return datetime.time or None.  asyncpg requires time objects for TIME columns."""
-    s = _str(val)
-    if s is None:
-        return None
-    try:
-        return pd.to_datetime(s, format="%H:%M:%S").time()
-    except Exception:
-        try:
-            return pd.to_datetime(s).time()
-        except Exception:
-            return None
+# Helpers imported from jobs.shared.parsers — see that module for docs.
 
 
 # ---------------------------------------------------------------------------
@@ -930,32 +840,32 @@ async def load_constructor_standings(
 
 
 # ---------------------------------------------------------------------------
-# Main orchestrator
+# Schedulable entry point — called by APScheduler (and tests)
 # ---------------------------------------------------------------------------
 
-async def main() -> None:
-    load_dotenv()
-    logger.remove()
-    logger.add(sys.stderr, format="{time:HH:mm:ss} | {level:<7} | {extra[run_id]} | {message}")
+async def run(pool: asyncpg.Pool) -> int:
+    """
+    Full Kaggle bootstrap, using an existing asyncpg pool.
+    Returns total rows loaded.
 
+    Wrapped by jobs/base.py ingestion_run context manager when called from
+    the scheduler; main() wraps it for CLI use.
+    """
     started_at_ms = int(time.time() * 1000)
     run_id = f"kaggle_bootstrap_{pd.Timestamp.utcnow().strftime('%Y%m%dT%H%M%SZ')}"
     log = logger.bind(run_id=run_id)
 
     log.info(f"Bootstrap run starting — run_id={run_id}")
 
-    dsn = get_db_dsn()
-    conn: asyncpg.Connection = await asyncpg.connect(dsn)
-
-    try:
+    async with pool.acquire() as conn:
         await validate_schema(conn, log)
         await insert_ingestion_run(conn, run_id, started_at_ms)
 
+    try:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             extract_dir = await download_and_extract(tmp_dir, log)
 
-            # Find CSVs by stem (case-insensitive)
             csv_map = {p.stem.lower(): p for p in extract_dir.rglob("*.csv")}
 
             def csv(name: str) -> pd.DataFrame:
@@ -967,37 +877,37 @@ async def main() -> None:
                     )
                 return pd.read_csv(path, keep_default_na=False, na_values=["\\N", ""])
 
-            log.info("Loading reference tables …")
-            n_seasons = await load_seasons(conn, log, csv("seasons"))
-            n_status, status_lookup = await load_status_codes(conn, log, csv("status"))
-            n_circuits, circuit_lookup = await load_circuits(conn, log, csv("circuits"))
-            n_drivers, driver_lookup = await load_drivers(conn, log, csv("drivers"))
-            n_teams, team_lookup = await load_teams(conn, log, csv("constructors"))
+            async with pool.acquire() as conn:
+                log.info("Loading reference tables …")
+                n_seasons = await load_seasons(conn, log, csv("seasons"))
+                n_status, status_lookup = await load_status_codes(conn, log, csv("status"))
+                n_circuits, circuit_lookup = await load_circuits(conn, log, csv("circuits"))
+                n_drivers, driver_lookup = await load_drivers(conn, log, csv("drivers"))
+                n_teams, team_lookup = await load_teams(conn, log, csv("constructors"))
 
-            log.info("Loading spine table …")
-            n_races, race_lookup = await load_races(conn, log, csv("races"), circuit_lookup)
+                log.info("Loading spine table …")
+                n_races, race_lookup = await load_races(conn, log, csv("races"), circuit_lookup)
 
-            log.info("Loading fact tables …")
-            n_results = await load_results(
-                conn, log, csv("results"),
-                race_lookup, driver_lookup, team_lookup, status_lookup,
-            )
-            n_qualifying = await load_qualifying(
-                conn, log, csv("qualifying"),
-                race_lookup, driver_lookup, team_lookup,
-            )
+                log.info("Loading fact tables …")
+                n_results = await load_results(
+                    conn, log, csv("results"),
+                    race_lookup, driver_lookup, team_lookup, status_lookup,
+                )
+                n_qualifying = await load_qualifying(
+                    conn, log, csv("qualifying"),
+                    race_lookup, driver_lookup, team_lookup,
+                )
 
-            log.info("Loading verification snapshots …")
-            n_drv_standings = await load_driver_standings(
-                conn, log, csv("driver_standings"),
-                race_lookup, driver_lookup,
-            )
-            n_con_standings = await load_constructor_standings(
-                conn, log, csv("constructor_standings"),
-                race_lookup, team_lookup,
-            )
+                log.info("Loading verification snapshots …")
+                n_drv_standings = await load_driver_standings(
+                    conn, log, csv("driver_standings"),
+                    race_lookup, driver_lookup,
+                )
+                n_con_standings = await load_constructor_standings(
+                    conn, log, csv("constructor_standings"),
+                    race_lookup, team_lookup,
+                )
 
-        # Per-table summary (decision 3b)
         total = (
             n_seasons + n_status + n_circuits + n_drivers + n_teams
             + n_races + n_results + n_qualifying
@@ -1020,20 +930,46 @@ async def main() -> None:
 
         finished_at_ms = int(time.time() * 1000)
         elapsed_s = (finished_at_ms - started_at_ms) / 1000
-        await update_ingestion_run(conn, run_id, "success", finished_at_ms, total)
+        async with pool.acquire() as conn:
+            await update_ingestion_run(conn, run_id, "success", finished_at_ms, total)
         log.info(f"Run complete — status=success  elapsed={elapsed_s:.1f}s  total_rows={total:,}")
+        return total
 
     except Exception as exc:
         finished_at_ms = int(time.time() * 1000)
         error_msg = str(exc)
         log.error(f"Run failed: {error_msg}")
         try:
-            await update_ingestion_run(conn, run_id, "failed", finished_at_ms, None, error_msg[:2000])
+            async with pool.acquire() as conn:
+                await update_ingestion_run(conn, run_id, "failed", finished_at_ms, None, error_msg[:2000])
         except Exception:
             pass
         raise
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point — thin wrapper around run()
+# ---------------------------------------------------------------------------
+
+def _get_dsn_from_env() -> str:
+    host = os.environ.get("POSTGRES_HOST", "localhost")
+    port = os.environ.get("POSTGRES_PORT", "5432")
+    user = os.environ["POSTGRES_USER"]
+    password = os.environ["POSTGRES_PASSWORD"]
+    db = os.environ["POSTGRES_DB"]
+    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
+
+
+async def main() -> None:
+    load_dotenv()
+    logger.remove()
+    logger.add(sys.stderr, format="{time:HH:mm:ss} | {level:<7} | {extra[run_id]} | {message}")
+
+    pool = await asyncpg.create_pool(_get_dsn_from_env(), min_size=1, max_size=5)
+    try:
+        await run(pool)
     finally:
-        await conn.close()
+        await pool.close()
 
 
 if __name__ == "__main__":

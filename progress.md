@@ -6,9 +6,9 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M1 — COMPLETE ✅
-**Last session date:** 2026-05-06 (Session 5 — Frontend)
-**Next action:** Decide between M2 (Pipelines Service + FastF1 ingestion) or M1.5 gap-fill (teams/circuits/qualifying endpoints + pages). Recommendation: M2.
+**Active milestone:** M2 — COMPLETE ✅
+**Last session date:** 2026-05-08 (Session 6 — Pipelines Service)
+**Next action:** Decide between M1.5 gap-fill (teams/circuits/qualifying) or M3 (Predict Service + ML). Backfill historical FastF1 data (`make pipelines-trigger-season SEASON=20xx`) as needed.
 
 ---
 
@@ -82,16 +82,47 @@
 
 ---
 
+## ✅ Completed Milestones (continued)
+
+### M2 — Pipelines Service _(completed Session 6)_
+
+**Service**
+- FastAPI service at `services/pipelines/` on port 8002
+- APScheduler `AsyncIOScheduler` on FastAPI's event loop; `misfire_grace_time=600`, `max_instances=1`
+- Lifespan: `init_pool` → `fastf1_client.enable_cache` → `driver_code_map.load` (101 entries) → `register_jobs` → `scheduler.start`
+- CORSMiddleware allows localhost:3000 and :5173; JSON request logs; global 500 handler
+
+**Alembic migrations**
+- Raw SQL mode (`target_metadata = None`); `sqlalchemy.url` blank in alembic.ini; `env.py` reads `POSTGRES_DSN` from `os.environ`
+- Migration `0001_add_fastf1_columns`: ADD COLUMN (compound, tire_life, is_personal_best, sector1/2/3_ms, speed traps) to `stats.lap_times`; CREATE `stats.weather`; CREATE `pipelines.data_source_state`
+
+**Jobs**
+- `weekly_kaggle_refresh` — cron Mon 08:00; calls `bootstrap_kaggle.run(pool)` directly (no wrapper; manages its own ingestion_run row)
+- `post_race_fastf1_ingestion` — cron Mon 10:00; ingests 1 race (latest past race not yet watermarked); exits immediately if up-to-date
+- `backfill_fastf1_historical` — manual trigger only; iterates every race in a given season
+
+**FastF1 ingestion (`fastf1_session.py`)**
+- Decodes `'2024_22'` → season/round; skips pre-2018 with warning
+- `session.load(laps=True, weather=True, telemetry=False)` run in `run_in_executor` (FastF1 is sync)
+- Upserts `stats.lap_times`, `stats.weather`, `stats.pit_stops`; calls `set_watermark`
+- Driver code anti-corruption layer via `driver_code_map` (101 entries; `stats.drivers WHERE code IS NOT NULL`)
+- Watermark: `pipelines.data_source_state` tracks last ingested race for idempotent scheduling
+
+**API endpoints**
+- `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/trigger`
+- `GET /runs`, `GET /runs/{run_id}` with `?status`, `?source`, `?limit`, `?offset`
+
+**Verified end-to-end**
+- 2024_22 (Abu Dhabi): 938 lap rows (HARD 708, MEDIUM 220, SOFT 10), 143 weather samples, 41 pit stops ✓
+- `status: success`, `rows_loaded: 1122` in ingestion_runs ✓
+
+---
+
 ## 📋 Upcoming Milestones
 
-### M2 — Pipelines Service _(Week 3, next)_
+### M2 — Pipelines Service _(COMPLETE)_
 
-- APScheduler-based pipeline runner
-- Extend bootstrap loader to handle FastF1 source (telemetry, weather)
-- Populate `lap_times` and `pit_stops` tables (already created in M1)
-- Schema evolution + Alembic migrations setup
-
-### M1.5 — Optional gap-fill _(deferred)_
+### M1.5 — Optional gap-fill _(next candidate)_
 
 - `GET /teams`, `GET /teams/{team_id}` endpoints + team profile page
 - `GET /circuits`, `GET /circuits/{circuit_id}` endpoints + circuit profile page
@@ -151,6 +182,11 @@
 | 2026-05-06 | F1 broadcast / timing-tower aesthetic (not F1.com clone)                    | Honest match for product (data analytics, not marketing); dark mode, F1 red as accent only, carbon neutrals dominant                |
 | 2026-05-06 | shadcn/ui copy-pasted, not as runtime dependency                            | Full component ownership, no version-lock surprises, theme-able via CSS vars                                                        |
 | 2026-05-06 | CORS middleware as default for browser-facing services                      | Frontend on :3000, backend on :8001 = different origins; SOP blocks fetches without explicit CORS headers. curl unaffected (no SOP) |
+| 2026-05-08 | APScheduler jobs: `BackgroundTasks.add_task(fn)` not `asyncio.create_task` | Starlette runs BackgroundTasks via `run_in_threadpool` — no running event loop; `asyncio.create_task` crashes with RuntimeError       |
+| 2026-05-08 | `bootstrap_kaggle.run(pool)` called directly in scheduler, no `ingestion_run` wrapper | Manages its own ingestion_runs row internally; wrapping causes double-write                                             |
+| 2026-05-08 | `session.t0_date` raises DataNotLoadedError without `telemetry=True`        | FastF1 boolean check `if session.t0_date` also raises; wrap in try/except and fall back to session_start_ms=0                        |
+| 2026-05-08 | Alembic: blank `sqlalchemy.url` in alembic.ini; read DSN from env in env.py | ConfigParser `%(VAR)s` interpolation throws KeyError when value contains `://`; env read is the only safe approach                   |
+| 2026-05-08 | `psycopg2-binary` required alongside asyncpg                                | SQLAlchemy `create_engine` (sync; used only by Alembic) defaults to psycopg2; asyncpg is async-only                                 |
 
 ---
 
@@ -175,10 +211,27 @@
 - **Dockerfile must explicitly COPY tests/** — easy to forget when adding new top-level dirs; audit Dockerfile every time.
 - **CORS middleware required for any browser-facing service** — Stats Service initially had no CORS config; frontend at :3000 was blocked. Added `CORSMiddleware` allowing `http://localhost:3000` and `http://localhost:5173`. Add to every future browser-facing service.
 - **zsh treats `?` as glob char** — `curl http://localhost:8001/drivers?limit=2` fails on macOS zsh with "no matches found." Quote URLs containing `?` or `&`. Shell quirk, not a code bug.
+- **FastF1 `session.t0_date` requires `telemetry=True`** — property raises `DataNotLoadedError` when `telemetry=False`. Even `if session.t0_date:` triggers the error. Wrap all `t0_date` access in try/except and fall back to 0.
+- **FastF1 silently swallows some download errors** — `session.load()` may return without raising but leave `_laps=None`. Probe `len(session.laps)` immediately after load to surface `DataNotLoadedError` so tenacity retries.
+- **Starlette BackgroundTasks requires async function reference, not coroutine** — pass `add_task(fn, *args)`, never `add_task(asyncio.create_task, fn())`. The latter has no event loop in the threadpool context.
+- **FastF1 cold download: 10–15 min per season** — first fetch hits the F1 timing API (no cache). Subsequent runs are instant file reads. Don't interpret long silence as a hang.
+- **`backfill_fastf1_historical` is manual-only** — not registered with APScheduler; trigger via `POST /jobs/backfill_fastf1_historical/trigger` with `{"params":{"season":2018}}` or `make pipelines-trigger-season SEASON=2018`.
 
 ---
 
 ## 📚 Concepts Learned This Session
+
+### Session 6 — 2026-05-08 (Pipelines Service / M2)
+
+- **APScheduler `AsyncIOScheduler`** — runs on FastAPI's event loop; add jobs at startup via `scheduler.add_job()`; `misfire_grace_time` handles server restarts during a scheduled window; `max_instances=1` prevents overlap.
+- **`BackgroundTasks.add_task(fn, *args)` pattern** — Starlette awaits async functions directly; never wrap with `asyncio.create_task` (requires a running loop, which BackgroundTasks doesn't have). Pass the function reference, not a coroutine.
+- **`ingestion_run` async context manager** (`jobs/base.py`) — `async with ingestion_run(pool, source, run_id) as ctx:` writes `status=running` on entry, `status=success` on exit, `status=failed` on exception. `ctx.rows_loaded` is the only mutable field.
+- **Alembic raw SQL mode** — `target_metadata = None`; use `op.execute()` for all DDL; blank `sqlalchemy.url` in alembic.ini; `_get_url()` in `env.py` reads `os.environ["POSTGRES_DSN"]` to avoid ConfigParser interpolation errors.
+- **FastF1 `session.load()` gotchas** — synchronous; run via `run_in_executor`. `telemetry=False` leaves `t0_date` inaccessible. Silently swallows some download errors — probe `len(session.laps)` to surface `DataNotLoadedError` for tenacity retry.
+- **Driver code anti-corruption layer** — `stats.drivers WHERE code IS NOT NULL` → `dict[str, str]` (`'HAM' → 'hamilton'`); loaded once at startup; O(1) FK resolution for all lap rows.
+- **Watermark pattern** — `pipelines.data_source_state (source, last_ingested_race_id)` upserted after each successful ingest; scheduler reads it to determine whether a new race needs processing (idempotent scheduling).
+- **Double-write problem** — `bootstrap_kaggle.run()` manages its own `ingestion_runs` row; the scheduler must NOT wrap it in `ingestion_run()`. Two writers → duplicate or conflicting rows.
+- **`psycopg2-binary` alongside asyncpg** — Alembic uses synchronous SQLAlchemy `create_engine`; asyncpg is async-only. Both drivers needed in the same container.
 
 ### Session 5 — 2026-05-06 (Frontend)
 
@@ -280,6 +333,23 @@ make psql                # verify: \dn (schemas), \dt stats.* (tables)
 curl 'http://localhost:8001/drivers?limit=2'
 curl http://localhost:8001/drivers/hamilton
 curl http://localhost:8001/docs
+
+# Pipelines Service (port 8002)
+make pipelines-logs                                # tail pipelines logs
+curl http://localhost:8002/jobs                    # list scheduled jobs
+curl http://localhost:8002/runs                    # list ingestion runs
+make pipelines-trigger-race RACE=2024_22           # trigger single race
+make pipelines-trigger-season SEASON=2018          # backfill full season
+make pipelines-trigger-job JOB=weekly_kaggle_refresh
+
+# Alembic migrations
+make alembic-revision MSG='describe change'        # create new migration
+make alembic-upgrade                               # apply pending migrations
+make alembic-downgrade                             # roll back one migration
+
+# Spot-check FastF1 data
+docker compose exec postgres psql -U f1 -d f1 \
+  -c "SELECT compound, COUNT(*) FROM stats.lap_times WHERE race_id='2024_22' GROUP BY compound;"
 ```
 
 ---
@@ -311,7 +381,8 @@ context:
 - progress.md
 - infra/postgres/init.sql
 
-M0 + M1 are complete. Stats Service runs on :8001, frontend on :3000.
+M0 + M1 + M2 are complete. Stats Service :8001, Pipelines Service :8002,
+frontend :3000.
 
 Today's goal: [SPECIFIC GOAL]
 ```
@@ -329,7 +400,7 @@ Today's goal: [SPECIFIC GOAL]
 | Chatbot p95                    | 3 s         | —                                    | —             |
 | Stats test count / coverage    | 70%+ cov    | 23 tests pass                        | Session 4     |
 | Frontend Lighthouse a11y       | ≥ 90        | _(verify)_                           | Session 5     |
-| Services up in compose         | 4 (Phase 1) | 4 (postgres, redis, stats, frontend) | Session 5     |
+| Services up in compose         | 4 (Phase 1) | 5 (postgres, redis, stats, frontend, pipelines) | Session 6     |
 
 ---
 
