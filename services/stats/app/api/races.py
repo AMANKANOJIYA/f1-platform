@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections import defaultdict
+
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException
 
 from .. import config, db
 from ..cache import cached_or_compute
 from ..models.race import RaceDetail, RaceSummary
+from ..models.replay import ReplayDataResponse
 from ..reference.status_codes import get_status_text
 
 router = APIRouter(tags=["races"])
@@ -31,6 +34,16 @@ def _ttl_for_season(season: int) -> int:
 
 def _season_from_race_id(race_id: str) -> int:
     return int(race_id.split("_")[0])
+
+
+def _replay_key(race_id: str) -> str:
+    return f"stats:race:{race_id}:replay-data"
+
+
+class _MissingLayout(Exception):
+    """Raised inside cached_or_compute when circuit_layouts row is absent.
+    Propagates cleanly through the helper so the caller can return a distinct
+    404 message without caching the miss."""
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +152,138 @@ async def get_race_results(
         return race
 
     data = await cached_or_compute(key, ttl, compute)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Race '{race_id}' not found")
+    return data
+
+
+# ---------------------------------------------------------------------------
+# GET /races/{race_id}/replay-data
+# ---------------------------------------------------------------------------
+
+@router.get("/races/{race_id}/replay-data", response_model=ReplayDataResponse)
+async def get_replay_data(
+    race_id: str,
+    conn: asyncpg.Connection = Depends(db.get_db),
+) -> ReplayDataResponse:
+    key = _replay_key(race_id)
+    # Historical position data is settled; 24h TTL is safe.
+    ttl = config.TTL_PAST
+
+    async def compute() -> dict | None:
+        # 1. Verify race exists
+        race_row = await conn.fetchrow(
+            """
+            SELECT r.race_id, r.name, r.circuit_id
+            FROM stats.races r
+            WHERE r.race_id = $1
+            """,
+            race_id,
+        )
+        if race_row is None:
+            return None  # signals "race not found" — caller raises 404
+
+        # 2. Fetch circuit layout (raises _MissingLayout if absent — not cached)
+        layout_row = await conn.fetchrow(
+            """
+            SELECT centerline_points, bounding_box
+            FROM stats.circuit_layouts
+            WHERE circuit_id = $1
+            """,
+            race_row["circuit_id"],
+        )
+        if layout_row is None:
+            raise _MissingLayout()
+
+        # 3. Fetch all position samples for this race (~430k rows)
+        samples = await conn.fetch(
+            """
+            SELECT driver_id, sample_at_ms, x_dm, y_dm, status
+            FROM stats.position_samples
+            WHERE race_id = $1
+            ORDER BY sample_at_ms, driver_id
+            """,
+            race_id,
+        )
+        if not samples:
+            raise _MissingLayout()
+
+        # 4. Fetch driver + team metadata via results table
+        driver_rows = await conn.fetch(
+            """
+            SELECT
+                d.driver_id,
+                d.code,
+                d.forename,
+                d.surname,
+                res.team_id
+            FROM stats.drivers d
+            JOIN stats.results res ON res.driver_id = d.driver_id
+            WHERE res.race_id = $1
+            """,
+            race_id,
+        )
+        driver_meta: dict[str, dict] = {row["driver_id"]: dict(row) for row in driver_rows}
+
+        # 5. Reshape into columnar format: one list per attribute per driver
+        driver_cols: dict[str, dict] = defaultdict(
+            lambda: {"x": [], "y": [], "status": []}
+        )
+        all_ms: list[int] = []
+
+        for s in samples:
+            did = s["driver_id"]
+            driver_cols[did]["x"].append(s["x_dm"])
+            driver_cols[did]["y"].append(s["y_dm"])
+            driver_cols[did]["status"].append(s["status"])
+            all_ms.append(s["sample_at_ms"])
+
+        duration_ms = max(all_ms) - min(all_ms) if all_ms else 0
+
+        # 6. Decode JSONB columns (asyncpg returns Python objects for JSONB)
+        centerline = layout_row["centerline_points"]
+        bounding_box = layout_row["bounding_box"]
+        if isinstance(centerline, str):
+            import json as _json
+            centerline = _json.loads(centerline)
+        if isinstance(bounding_box, str):
+            import json as _json
+            bounding_box = _json.loads(bounding_box)
+
+        drivers = []
+        for driver_id, cols in driver_cols.items():
+            meta = driver_meta.get(driver_id, {})
+            drivers.append({
+                "driver_id": driver_id,
+                "code": meta.get("code"),
+                "forename": meta.get("forename", ""),
+                "surname": meta.get("surname", ""),
+                "team_id": meta.get("team_id"),
+                "team_color": None,  # looked up client-side via team-colors.ts
+                "samples": cols,
+            })
+
+        return {
+            "race_id": race_id,
+            "race_name": race_row["name"],
+            "circuit_id": race_row["circuit_id"],
+            "duration_ms": duration_ms,
+            "sample_interval_ms": 250,
+            "track": {
+                "centerline": centerline,
+                "bounding_box": bounding_box,
+            },
+            "drivers": drivers,
+        }
+
+    try:
+        data = await cached_or_compute(key, ttl, compute)
+    except _MissingLayout:
+        raise HTTPException(
+            status_code=404,
+            detail="Replay data not yet ingested for this race",
+        )
+
     if data is None:
         raise HTTPException(status_code=404, detail=f"Race '{race_id}' not found")
     return data

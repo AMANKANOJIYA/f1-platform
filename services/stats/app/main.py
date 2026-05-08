@@ -7,8 +7,9 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from loguru import logger
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from loguru import logger
 
 
 from . import cache, config, db
@@ -99,6 +100,12 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         content={"detail": "Internal server error", "request_id": request_id},
     )
 
+
+# GZipMiddleware is added before CORS (inner layer) so response compression
+# happens first; CORS headers are then applied to the already-compressed response.
+# minimum_size=1000 skips tiny responses (errors, health checks) where gzip
+# overhead exceeds savings.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 # CORSMiddleware must be added last so it wraps the entire stack and handles
 # OPTIONS preflight requests before anything else touches them.

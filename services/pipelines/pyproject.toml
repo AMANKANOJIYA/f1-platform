@@ -23,6 +23,8 @@ dependencies = [
     "alembic>=1.13",
     "sqlalchemy>=2.0",
     "psycopg2-binary>=2.9",  # sync driver for Alembic's create_engine (asyncpg is async-only)
+    # Race Replay: Douglas-Peucker simplification for circuit centerlines
+    "rdp>=0.8",
     # Existing deps
     "pandas>=2.2",
     "loguru>=0.7",

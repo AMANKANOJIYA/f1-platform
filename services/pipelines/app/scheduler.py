@@ -33,6 +33,10 @@ JOB_REGISTRY: dict[str, dict] = {
         "name": "FastF1 Historical Backfill",
         "schedule": None,   # manual trigger only
     },
+    "fastf1_positions_ingest": {
+        "name": "FastF1 Positions Ingestion",
+        "schedule": None,   # manual trigger only; params: {race_id} or {season}
+    },
 }
 
 

@@ -6,9 +6,9 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M2 — COMPLETE ✅
-**Last session date:** 2026-05-08 (Session 6 — Pipelines Service)
-**Next action:** Decide between M1.5 gap-fill (teams/circuits/qualifying) or M3 (Predict Service + ML). Backfill historical FastF1 data (`make pipelines-trigger-season SEASON=20xx`) as needed.
+**Active milestone:** M2.5 — Backend COMPLETE ✅
+**Last session date:** 2026-05-08 (Session 7 — Race Replay Backend)
+**Next action:** Run `make positions-trigger-race RACE=2024_22` to verify end-to-end ingest (DoD steps 2–5). Then decide: M2.5 frontend (replay visualiser) or M3 (Predict Service + ML).
 
 ---
 
@@ -118,6 +118,39 @@
 
 ---
 
+---
+
+## ✅ Completed Milestones (continued)
+
+### M2.5 — Race Replay Backend _(completed Session 7)_
+
+**Schema**
+- Alembic migration `0002_add_position_samples` — `stats.position_samples` (composite PK + idx_pos_samples_race) and `stats.circuit_layouts` (circuit-level singleton, ON CONFLICT DO NOTHING)
+- Status as SMALLINT 0=OnTrack / 1=OffTrack / 2=InGarage; X/Y as INTEGER decimeters
+
+**Ingestion job** (`jobs/ingestion/fastf1_positions.py`)
+- `telemetry=True` required for `session.pos_data` in FastF1 3.x (weather=False — handled by existing fastf1_session.py)
+- Number→driver_id map built locally from `session.results` (number → Abbreviation → driver_code_map); `driver_code_map` module unchanged
+- rdp Douglas-Peucker simplification (epsilon=5 dm) for circuit centerline from race winner's first ~250 OnTrack samples
+- `ingestion_run()` context manager; watermark source `'fastf1_positions'`
+
+**Scheduler / API**
+- `fastf1_positions_ingest` added to `JOB_REGISTRY` (schedule=None, manual only)
+- Trigger accepts `{race_id}` (one race) or `{season}` (all races, 2s sleep between); 422 if neither
+- `source_map` updated in `jobs.py` for last-run display
+
+**Stats endpoint** (`GET /races/{race_id}/replay-data`)
+- Cache key `stats:race:{race_id}:replay-data`, TTL 86400s
+- _MissingLayout sentinel exception pattern — propagates through `cached_or_compute` to return distinct 404 messages for "race not found" vs "layout not yet ingested"
+- Columnar JSON: `samples: {x: [int], y: [int], status: [int]}` per driver
+- GZipMiddleware added to stats main.py (minimum_size=1000); GZip inner, CORS outer
+
+**Makefile**: `positions-trigger-race RACE=`, `positions-trigger-season SEASON=`
+
+**Tests**: 4 pipelines tests (happy path + watermark, pre-2018 skip, ON CONFLICT DO NOTHING, season iteration mock); 4 stats tests (happy path columnar JSON, 404 no layout, 404 unknown race, cache hit verification via Redis key)
+
+---
+
 ## 📋 Upcoming Milestones
 
 ### M2 — Pipelines Service _(COMPLETE)_
@@ -187,6 +220,10 @@
 | 2026-05-08 | `session.t0_date` raises DataNotLoadedError without `telemetry=True`        | FastF1 boolean check `if session.t0_date` also raises; wrap in try/except and fall back to session_start_ms=0                        |
 | 2026-05-08 | Alembic: blank `sqlalchemy.url` in alembic.ini; read DSN from env in env.py | ConfigParser `%(VAR)s` interpolation throws KeyError when value contains `://`; env read is the only safe approach                   |
 | 2026-05-08 | `psycopg2-binary` required alongside asyncpg                                | SQLAlchemy `create_engine` (sync; used only by Alembic) defaults to psycopg2; asyncpg is async-only                                 |
+| 2026-05-08 | FastF1 `session.pos_data` requires `telemetry=True` in FastF1 3.x           | pos_data load path is co-located with telemetry; `telemetry=False` leaves pos_data empty. Separate load function in fastf1_positions.py; fastf1_session.py unchanged |
+| 2026-05-08 | `_MissingLayout` exception propagates through `cached_or_compute` for dual-404 | cached_or_compute only avoids caching None returns; exceptions propagate normally. Allows "race not found" vs "replay not ingested" 404 without duplicate DB queries |
+| 2026-05-08 | GZipMiddleware inner, CORSMiddleware outer in stats main.py                  | `add_middleware` prepends; last call is outermost. GZip added before CORS so compression happens before CORS headers are attached    |
+| 2026-05-08 | pos_data keys are driver NUMBER strings, not 3-letter codes                  | FastF1 returns '44', '1' etc. Build number→driver_id bridge locally via session.results (has both DriverNumber and Abbreviation); driver_code_map module untouched |
 
 ---
 
@@ -214,6 +251,11 @@
 - **FastF1 `session.t0_date` requires `telemetry=True`** — property raises `DataNotLoadedError` when `telemetry=False`. Even `if session.t0_date:` triggers the error. Wrap all `t0_date` access in try/except and fall back to 0.
 - **FastF1 silently swallows some download errors** — `session.load()` may return without raising but leave `_laps=None`. Probe `len(session.laps)` immediately after load to surface `DataNotLoadedError` so tenacity retries.
 - **Starlette BackgroundTasks requires async function reference, not coroutine** — pass `add_task(fn, *args)`, never `add_task(asyncio.create_task, fn())`. The latter has no event loop in the threadpool context.
+- **`make alembic-upgrade` uses the alembic binary's own Python** — if you get `No module named 'psycopg2'` even after `pip3 install psycopg2-binary`, the alembic binary at `/Library/Frameworks/Python.framework/Versions/3.13/bin/alembic` uses a different interpreter. Fix: `/Library/Frameworks/Python.framework/Versions/3.13/bin/pip3 install psycopg2-binary`.
+- **FastF1 emits a burst of [0, 0] OnTrack samples at race start** — before GPS locks, the F1 timing system broadcasts position data with X=0, Y=0 at the first sample_at_ms (all 20 drivers, same timestamp). These get ingested into position_samples with status=0. Circuit layout derivation must filter `WHERE x_dm != 0 OR y_dm != 0` to avoid rdp collapsing everything to `[[0,0],[0,0]]`.
+- **rdp() returns numpy ndarray, not Python list** — `json.dumps(rdp_result)` raises TypeError. Always call `.tolist()` on the result before serialising.
+- **FastF1 `pos_data` requires `telemetry=True`** — position data load path is shared with telemetry in FastF1 3.x. `fastf1_positions.py` uses its own `_load_session_sync` (telemetry=True, weather=False) rather than the shared `fastf1_client.load_session` (which uses telemetry=False for lap-times ingest).
+- **`rdp` library for Douglas-Peucker** — added to pipelines `pyproject.toml`. `rdp(points, epsilon=5)` takes a list of `[x, y]` pairs and returns simplified list. epsilon=5 dm ≈ 0.5m tolerance.
 - **FastF1 cold download: 10–15 min per season** — first fetch hits the F1 timing API (no cache). Subsequent runs are instant file reads. Don't interpret long silence as a hang.
 - **`backfill_fastf1_historical` is manual-only** — not registered with APScheduler; trigger via `POST /jobs/backfill_fastf1_historical/trigger` with `{"params":{"season":2018}}` or `make pipelines-trigger-season SEASON=2018`.
 
@@ -350,6 +392,21 @@ make alembic-downgrade                             # roll back one migration
 # Spot-check FastF1 data
 docker compose exec postgres psql -U f1 -d f1 \
   -c "SELECT compound, COUNT(*) FROM stats.lap_times WHERE race_id='2024_22' GROUP BY compound;"
+
+# Race Replay ingest (M2.5)
+make positions-trigger-race RACE=2024_22       # trigger one race
+make positions-trigger-season SEASON=2024      # trigger full season (manual after 2024_22 verified)
+
+# Verify position samples
+docker compose exec postgres psql -U f1 -d f1 \
+  -c "SELECT COUNT(*) FROM stats.position_samples WHERE race_id='2024_22';"
+
+# Verify circuit layout
+docker compose exec postgres psql -U f1 -d f1 \
+  -c "SELECT circuit_id, race_id_source FROM stats.circuit_layouts;"
+
+# Replay endpoint (gzip — pipe through gunzip or use Accept-Encoding)
+curl -s -H 'Accept-Encoding: gzip' http://localhost:8001/races/2024_22/replay-data | gunzip | jq '.duration_ms, (.drivers | length)'
 ```
 
 ---
