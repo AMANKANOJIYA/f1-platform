@@ -60,11 +60,11 @@ async def test_pre2018_skip_returns_zero(pool):
 
 
 @pytest.mark.asyncio
-async def test_circuit_layout_conflict_do_nothing(pool):
+async def test_circuit_layout_conflict_do_update(pool):
     """
-    Second ingest for the same circuit must not overwrite the existing layout.
-    Seed a circuit_layouts row with known centerline values, run ingest,
-    then verify the seeded values are unchanged.
+    Second ingest for the same circuit MUST overwrite the existing layout.
+    Seed a circuit_layouts row with dummy sentinel values, run ingest,
+    then verify the sentinel was replaced by the real derived layout.
     """
     from jobs.ingestion.fastf1_positions import ingest
     import json
@@ -76,7 +76,7 @@ async def test_circuit_layout_conflict_do_nothing(pool):
         )
     circuit_id = race_row["circuit_id"]
 
-    # Seed a sentinel layout that ingest must NOT overwrite
+    # Seed a sentinel layout that ingest MUST overwrite
     sentinel_centerline = [[9999, 9999], [8888, 8888]]
     sentinel_bbox = {"min_x": 9000, "max_x": 9999, "min_y": 9000, "max_y": 9999}
 
@@ -96,22 +96,24 @@ async def test_circuit_layout_conflict_do_nothing(pool):
             json.dumps(sentinel_bbox),
         )
 
-    # Ingest the race — circuit_layouts INSERT should be DO NOTHING
+    # Ingest the race — circuit_layouts INSERT should DO UPDATE (overwrite sentinel)
     await ingest(RACE_ID, pool)
 
     async with pool.acquire() as conn:
         layout_row = await conn.fetchrow(
-            "SELECT centerline_points FROM stats.circuit_layouts WHERE circuit_id = $1",
+            "SELECT centerline_points, bounding_box FROM stats.circuit_layouts WHERE circuit_id = $1",
             circuit_id,
         )
 
-    # Verify our sentinel is still there (not overwritten by ingest)
     stored = layout_row["centerline_points"]
     if isinstance(stored, str):
         import json as _json
         stored = _json.loads(stored)
-    assert stored == sentinel_centerline, (
-        "circuit_layouts was overwritten — ON CONFLICT DO NOTHING not working"
+    assert stored != sentinel_centerline, (
+        "circuit_layouts was NOT overwritten — ON CONFLICT DO UPDATE not working"
+    )
+    assert len(stored) > 2, (
+        f"Expected > 2 centerline points from real data, got {len(stored)}"
     )
 
 

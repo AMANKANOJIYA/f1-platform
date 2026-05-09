@@ -9,6 +9,7 @@ import { driversIndexRoute } from './routes/drivers.index'
 import { driverDetailRoute } from './routes/drivers.$driverId'
 import { racesSeasonRoute } from './routes/races.$season'
 import { raceDetailRoute } from './routes/races.$season.$round'
+import { raceReplayRoute } from './routes/races.$season.$round.replay'
 
 import { ThemeProvider } from './components/ThemeProvider'
 import '@/styles/globals.css'
@@ -29,6 +30,7 @@ const routeTree = rootRoute.addChildren([
   driverDetailRoute,
   racesSeasonRoute,
   raceDetailRoute,
+  raceReplayRoute,
 ])
 
 const router = createRouter({

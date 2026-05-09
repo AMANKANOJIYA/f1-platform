@@ -150,8 +150,6 @@ async def ingest(race_id: str, pool: asyncpg.Pool) -> int:
     pos_data: dict = session.pos_data  # dict[str, DataFrame]; keys are number strings
 
     all_records: list[tuple] = []
-    all_x: list[int] = []
-    all_y: list[int] = []
     sanity_logged = False
 
     for driver_num, df in pos_data.items():
@@ -180,8 +178,6 @@ async def ingest(race_id: str, pool: asyncpg.Pool) -> int:
             status = _STATUS_MAP.get(str(row.get("Status", "")), 1)
 
             records.append((race_id, driver_id, sample_ms, x_dm, y_dm, status))
-            all_x.append(x_dm)
-            all_y.append(y_dm)
 
         if not sanity_logged and records:
             # Sanity check: a real circuit spans ~5,000–15,000 dm in each axis.
@@ -219,7 +215,7 @@ async def ingest(race_id: str, pool: asyncpg.Pool) -> int:
     # ------------------------------------------------------------------
     # 6. Derive circuit_layouts row (ON CONFLICT DO NOTHING — first wins)
     # ------------------------------------------------------------------
-    await _store_circuit_layout(pool, log, circuit_id, race_id, all_x, all_y)
+    await _store_circuit_layout(pool, log, circuit_id, race_id)
 
     # ------------------------------------------------------------------
     # 7. Update watermark
@@ -237,101 +233,165 @@ async def _store_circuit_layout(
     log,
     circuit_id: str,
     race_id: str,
-    all_x: list[int],
-    all_y: list[int],
 ) -> None:
     """
     Derive centerline + bounding box from stats.position_samples (the rows we
-    just wrote) and INSERT into stats.circuit_layouts ON CONFLICT DO NOTHING.
+    just wrote) and UPSERT into stats.circuit_layouts.
 
-    Reading from the DB rather than from raw pos_data avoids two FastF1 quirks:
-      1. The first N samples of pos_data are at [0, 0] (telemetry not yet
-         initialized at race start — before the lights go out the F1 timing
-         system reports a default origin).
-      2. rdp() returns a numpy ndarray which json.dumps cannot serialize;
-         we call .tolist() to convert to plain Python lists.
+    Bbox is computed from ALL valid samples (status=0, non-zero) across all 20
+    drivers — not from a filtered centerline subset. This prevents the
+    Monaco/Imola/Miami bbox bug where a single driver's partial lap produced a
+    degenerate bounding box.
 
-    The first race ingested for a circuit determines its layout permanently.
+    Centerline is derived from a single driver's lap 1 (the driver with the
+    most clean samples in the first ~1500 timesteps). Deterministic tiebreaker:
+    (clean_count DESC, driver_id ASC).
+
+    ON CONFLICT DO UPDATE overwrites any previously-locked-in broken layout.
     """
     async with pool.acquire() as conn:
-        # Find race winner's driver_id (P1 = most representative clean lap)
-        leader_row = await conn.fetchrow(
+        # Step 1: Compute bbox from ALL valid samples across all drivers
+        valid_rows = await conn.fetch(
             """
-            SELECT driver_id FROM stats.results
-            WHERE race_id = $1 AND position = 1
+            SELECT x_dm, y_dm FROM stats.position_samples
+            WHERE race_id = $1 AND status = 0
+              AND (x_dm != 0 OR y_dm != 0)
             """,
             race_id,
         )
-        if leader_row is None:
-            # Fallback: any driver with OnTrack samples for this race
-            leader_row = await conn.fetchrow(
-                """
-                SELECT driver_id FROM stats.position_samples
-                WHERE race_id = $1 AND status = 0
-                LIMIT 1
-                """,
-                race_id,
-            )
-        if leader_row is None:
-            log.warning("No leader found for circuit layout derivation; skipping")
-            return
 
-        leader_driver_id = leader_row["driver_id"]
+    if len(valid_rows) < 100:
+        log.warning(
+            f"Insufficient valid samples ({len(valid_rows)}) for layout; skipping"
+        )
+        return
 
-        # First 500 non-zero OnTrack samples for the leader.
-        # Exclude x=0/y=0 rows — FastF1 emits a burst of [0,0] samples at the
-        # very first timing broadcast (before GPS locks, typically at the same
-        # sample_at_ms). 500 samples at ~250 ms each ≈ 125 s ≈ one lap.
+    xs = [r["x_dm"] for r in valid_rows]
+    ys = [r["y_dm"] for r in valid_rows]
+    bbox = {
+        "min_x": min(xs), "max_x": max(xs),
+        "min_y": min(ys), "max_y": max(ys),
+    }
+
+    width_dm = bbox["max_x"] - bbox["min_x"]
+    height_dm = bbox["max_y"] - bbox["min_y"]
+    if width_dm < 1000 or height_dm < 1000:
+        log.error(
+            f"Bbox too small ({width_dm} × {height_dm} dm) for {circuit_id}; "
+            f"data corrupt — skipping layout"
+        )
+        return
+
+    log.info(
+        f"Layout for {circuit_id}: bbox computed from {len(valid_rows)} valid samples"
+    )
+
+    # Step 2: Pick the best driver for centerline derivation.
+    # Window: first 375s of VALID GPS data (from the first non-zero sample),
+    # not from session start. Session start includes pre-race with all-zero GPS.
+    # Pick driver with most clean samples — deterministic tiebreaker:
+    # (count DESC, driver_id ASC).
+    async with pool.acquire() as conn:
+        first_valid_ms = await conn.fetchval(
+            """
+            SELECT MIN(sample_at_ms) FROM stats.position_samples
+            WHERE race_id = $1 AND status = 0
+              AND (x_dm != 0 OR y_dm != 0)
+            """,
+            race_id,
+        )
+
+    if first_valid_ms is None:
+        log.warning("No valid GPS samples found; skipping layout centerline")
+        return
+
+    lap1_end_ms = first_valid_ms + 375000
+
+    async with pool.acquire() as conn:
+        best_driver_row = await conn.fetchrow(
+            """
+            SELECT driver_id, COUNT(*) AS clean_count
+            FROM stats.position_samples
+            WHERE race_id = $1 AND status = 0
+              AND (x_dm != 0 OR y_dm != 0)
+              AND sample_at_ms BETWEEN $2 AND $3
+            GROUP BY driver_id
+            ORDER BY clean_count DESC, driver_id ASC
+            LIMIT 1
+            """,
+            race_id,
+            first_valid_ms,
+            lap1_end_ms,
+        )
+
+    if best_driver_row is None:
+        log.warning("No driver with clean lap-1 samples; skipping layout")
+        return
+
+    centerline_driver = best_driver_row["driver_id"]
+    log.info(
+        f"Centerline driver: {centerline_driver} "
+        f"({best_driver_row['clean_count']} clean samples in lap-1 window "
+        f"{first_valid_ms}-{lap1_end_ms} ms)"
+    )
+
+    # Step 3: Fetch that driver's clean samples for the lap-1 window
+    async with pool.acquire() as conn:
         sample_rows = await conn.fetch(
             """
             SELECT x_dm, y_dm FROM stats.position_samples
             WHERE race_id = $1 AND driver_id = $2 AND status = 0
               AND (x_dm != 0 OR y_dm != 0)
+              AND sample_at_ms BETWEEN $3 AND $4
             ORDER BY sample_at_ms
-            LIMIT 500
             """,
             race_id,
-            leader_driver_id,
+            centerline_driver,
+            first_valid_ms,
+            lap1_end_ms,
         )
 
     if len(sample_rows) < 3:
         log.warning(
-            f"Only {len(sample_rows)} OnTrack DB samples for circuit layout; skipping"
+            f"Only {len(sample_rows)} centerline samples for {centerline_driver}; skipping"
         )
         return
 
     raw_points = [[r["x_dm"], r["y_dm"]] for r in sample_rows]
 
-    # Douglas-Peucker simplification: epsilon=5 dm ≈ 0.5 m, preserves corners.
-    # rdp() returns a numpy ndarray — call .tolist() for json.dumps compatibility.
     simplified_arr = rdp(raw_points, epsilon=5)
     try:
         simplified = simplified_arr.tolist()
     except AttributeError:
-        simplified = [list(p) for p in simplified_arr]  # already a list of lists
+        simplified = [list(p) for p in simplified_arr]
 
-    bounding_box = {
-        "min_x": min(all_x),
-        "max_x": max(all_x),
-        "min_y": min(all_y),
-        "max_y": max(all_y),
-    }
+    # Close the loop if first/last centerline points are within 200dm
+    if len(simplified) >= 2:
+        dx = simplified[0][0] - simplified[-1][0]
+        dy = simplified[0][1] - simplified[-1][1]
+        if (dx * dx + dy * dy) < 200 * 200:
+            simplified.append(simplified[0])
 
+    # Step 4: Upsert — ON CONFLICT DO UPDATE overwrites broken layouts
     async with pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO stats.circuit_layouts
                 (circuit_id, race_id_source, centerline_points, bounding_box)
             VALUES ($1, $2, $3, $4)
-            ON CONFLICT (circuit_id) DO NOTHING
+            ON CONFLICT (circuit_id) DO UPDATE SET
+                centerline_points = EXCLUDED.centerline_points,
+                bounding_box      = EXCLUDED.bounding_box,
+                race_id_source    = EXCLUDED.race_id_source
             """,
             circuit_id,
             race_id,
             json.dumps(simplified),
-            json.dumps(bounding_box),
+            json.dumps(bbox),
         )
     log.info(
-        f"circuit_layouts: inserted for {circuit_id} "
+        f"circuit_layouts: upserted for {circuit_id} "
         f"({len(simplified)} centerline points after rdp, "
-        f"from {len(raw_points)} raw OnTrack samples)"
+        f"from {len(raw_points)} raw samples, "
+        f"bbox {width_dm}×{height_dm} dm)"
     )
