@@ -9,7 +9,7 @@ import { ErrorState } from '@/components/states/ErrorState'
 import { EmptyState } from '@/components/states/EmptyState'
 import { SkeletonTable } from '@/components/states/SkeletonTable'
 import { Skeleton } from '@/components/ui/Skeleton'
-import { ChevronLeft } from 'lucide-react'
+import { ChevronLeft, Clapperboard } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 
 const CURRENT_YEAR = new Date().getFullYear()
@@ -81,6 +81,12 @@ function RaceDetailPage() {
                     {race.results.length} classified
                   </span>
                 </h2>
+                <Button variant="outline" size="sm" asChild>
+                  <Link to="/races/$season/$round/replay" params={{ season, round }}>
+                    <Clapperboard className="h-4 w-4 mr-1.5" />
+                    Watch Replay
+                  </Link>
+                </Button>
               </div>
               <RaceResultsTable results={race.results} />
             </div>

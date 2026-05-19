@@ -6,9 +6,9 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M2 — COMPLETE ✅
-**Last session date:** 2026-05-08 (Session 6 — Pipelines Service)
-**Next action:** Decide between M1.5 gap-fill (teams/circuits/qualifying) or M3 (Predict Service + ML). Backfill historical FastF1 data (`make pipelines-trigger-season SEASON=20xx`) as needed.
+**Active milestone:** M2.5 — COMPLETE ✅ (Backend + Frontend + Extensions + Polish)
+**Last session date:** 2026-05-09 (Session 11 — Race Replay Data-Quality Recovery + UX Polish)
+**Next action:** Decide: M1.5 gap-fill (teams/circuits pages) or M3 (Predict Service + ML).
 
 ---
 
@@ -118,6 +118,152 @@
 
 ---
 
+---
+
+## ✅ Completed Milestones (continued)
+
+### M2.5 — Race Replay Backend _(completed Session 7)_
+
+**Schema**
+- Alembic migration `0002_add_position_samples` — `stats.position_samples` (composite PK + idx_pos_samples_race) and `stats.circuit_layouts` (circuit-level singleton, ON CONFLICT DO NOTHING)
+- Status as SMALLINT 0=OnTrack / 1=OffTrack / 2=InGarage; X/Y as INTEGER decimeters
+
+**Ingestion job** (`jobs/ingestion/fastf1_positions.py`)
+- `telemetry=True` required for `session.pos_data` in FastF1 3.x (weather=False — handled by existing fastf1_session.py)
+- Number→driver_id map built locally from `session.results` (number → Abbreviation → driver_code_map); `driver_code_map` module unchanged
+- rdp Douglas-Peucker simplification (epsilon=5 dm) for circuit centerline from race winner's first ~250 OnTrack samples
+- `ingestion_run()` context manager; watermark source `'fastf1_positions'`
+
+**Scheduler / API**
+- `fastf1_positions_ingest` added to `JOB_REGISTRY` (schedule=None, manual only)
+- Trigger accepts `{race_id}` (one race) or `{season}` (all races, 2s sleep between); 422 if neither
+- `source_map` updated in `jobs.py` for last-run display
+
+**Stats endpoint** (`GET /races/{race_id}/replay-data`)
+- Cache key `stats:race:{race_id}:replay-data`, TTL 86400s
+- _MissingLayout sentinel exception pattern — propagates through `cached_or_compute` to return distinct 404 messages for "race not found" vs "layout not yet ingested"
+- Columnar JSON: `samples: {x: [int], y: [int], status: [int]}` per driver
+- GZipMiddleware added to stats main.py (minimum_size=1000); GZip inner, CORS outer
+
+**Makefile**: `positions-trigger-race RACE=`, `positions-trigger-season SEASON=`
+
+**Tests**: 4 pipelines tests (happy path + watermark, pre-2018 skip, ON CONFLICT DO NOTHING, season iteration mock); 4 stats tests (happy path columnar JSON, 404 no layout, 404 unknown race, cache hit verification via Redis key)
+
+---
+
+---
+
+## ✅ Completed Milestones (continued)
+
+### M2.5 — Race Replay Data-Quality Recovery + UX Polish _(completed Session 11)_
+
+**Bug fixes — track derivation (`fastf1_positions.py`)**
+- Bbox now computed from ALL valid samples (status=0, non-zero) across all 20 drivers — fixes Monaco/Imola/Miami degenerate bbox
+- Bbox sanity check: rejects layouts with any dimension < 1000dm (100m)
+- Centerline derived from best-quality driver's lap-1 window (most clean samples in first 375s of valid GPS), not race winner's first 500 samples
+- Deterministic driver pick: `(clean_count DESC, driver_id ASC)` — re-ingestion produces identical layouts
+- GPS window is relative to first valid (non-zero) GPS timestamp, not session start — fixes "no clean samples" when pre-race occupies first 16 min
+- `ON CONFLICT DO NOTHING` → `ON CONFLICT DO UPDATE` — broken layouts from early ingestion are now overwritten on re-ingest
+- Loop closure: if first/last centerline points within 200dm, loop is closed
+
+**Bug fixes — start_finish derivation (`races.py`)**
+- Try drivers in finish order (P1, P2, ...) instead of only race winner — fixes Canada 2024_09 null heading crash
+- Returns `start_finish: null` gracefully if no driver has valid samples
+
+**Frontend graceful degradation**
+- `start_finish` now optional (`ReplayStartFinish | null`) in types, manifest, canvas, and render
+- Grid slot rendering skipped when `start_finish` is null (no crash)
+- Limited-telemetry warning banner shown when `start_finish` is null
+
+**New feature: Lap Counter Overlay**
+- `LapCounterOverlay.tsx`: absolute top-right, 64px Titillium Web mono, "LAP" subtitle
+- Uses leader's lap from `useReplayDerivedState`; totalLaps from max driver laps
+
+**New feature: Driver Label Anti-Collision**
+- Two-pass render in `drawCars`: pass 1 draws dots, pass 2 draws labels with proximity check
+- Labels hidden when car is within 25px of a higher-positioned car
+- Result: clustered cars show only leader's label; labels reappear as cars spread
+
+**Re-ingested all 2024 circuit layouts** — all 24 races verified: ≥80 centerline points, bbox > 1000dm both axes
+
+**Tests**
+- Pipeline: `test_circuit_layout_conflict_do_update` — verifies ON CONFLICT DO UPDATE overwrites sentinel
+- Stats: `test_replay_null_start_finish_when_no_valid_samples` — verifies graceful null handling
+
+---
+
+### M2.5 — Race Replay Backend Extensions _(completed Session 9)_
+
+**Extended `GET /races/{race_id}/replay-data`** — same endpoint, same TTL (24h), cache key bumped to `:v2` to force re-cache after deploy.
+
+**New top-level field**
+- `start_finish: {x_dm, y_dm, heading_dx, heading_dy}` — leader's first non-zero OnTrack GPS sample; unit-vector heading from sample 1→2. Frontend uses for s/f line marker + grid slot rendering.
+
+**New per-driver fields** (all from `stats.results JOIN stats.status_codes`)
+- `grid_position` — `null` for pit-lane starts (grid=0 in DB)
+- `final_position` — `null` for DNF/DSQ
+- `final_status` — denormalized text ("Finished", "Engine", "+1 Lap", …)
+- `final_points` — float (0.5 possible in half-points races)
+- `fastest_lap_rank` — 1 = race fastest; null if no fastest lap recorded
+
+**Lap-by-lap data** (`laps: [LapData]` per driver)
+- Source: `stats.lap_times` (ingested M2); empty list for pre-M2 races
+- Fields: `lap_number, lap_time_ms, compound, tire_life, sector1/2/3_ms, is_personal_best, gap_to_leader_at_end_ms`
+- Gap computed in a single SQL CTE: `SUM(time_ms) OVER (PARTITION BY driver_id ORDER BY lap)` gives cumulative time; `MIN(cum_ms) GROUP BY lap_number` gives leader's time at each lap; gap = difference. Leader = 0, others = positive ms, DNF laps = absent (natural, not null).
+
+**Models** (`services/stats/app/models/replay.py`)
+- `StartFinish`, `LapData`, `DriverReplayExtended` added
+- `ReplayDataResponse` updated: `start_finish` field + `drivers: list[DriverReplayExtended]`
+- `DriverReplaySamples` kept for backward-compat imports
+
+**Tests** — 6 stats replay tests (was 4):
+- Updated happy path: asserts all new fields present + unit vector heading
+- Updated cache test: cache key is now `:v2`
+- `test_lap_data_compound_matches_db`: Verstappen lap 1 compound from 2024_22 matches DB (skipped if data absent)
+- `test_gap_to_leader_lap1`: exactly 1 driver with gap=0, all others ≥ 0 (2024_22)
+
+**Verified**
+- `29/29 tests pass`
+- Cache miss: ~1193ms server-side; cache hit: ~131ms (~9x faster) ✓
+- Gzip response: 1.8MB (raw 8.2MB) — within acceptable range ✓
+- `start_finish` heading is a unit vector ✓
+- `grid_position=null` for pit-lane starters confirmed ✓
+
+---
+
+### M2.5 — Race Replay Frontend _(completed Session 8)_
+
+**New files**
+- `api/types.ts` — added `ReplayManifest`, `ReplayDriver`, `ReplayDriverRaw`, `ReplayDataResponse` types
+- `api/races.ts` — added `fetchReplayData`
+- `lib/replay-transform.ts` — `computeTransform(track, w, h)` → `dmToPixel(x, y)` with Y-flip + 40px padding
+- `lib/replay-render.ts` — `drawTrack`, `applyTrailFade`, `drawCars` (pure canvas functions)
+- `hooks/useReplayData.ts` — TanStack Query + `useMemo` typed-array conversion (Int32Array/Uint8Array)
+- `hooks/useReplayClock.ts` — RAF animation loop; `play/pause/seek/setSpeed`; cursor array per driver
+- `components/replay/ReplayCanvas.tsx` — two-layer canvas (OffscreenCanvas track + visible cars), ResizeObserver debounced 200ms
+- `components/replay/ReplayControls.tsx` — play/pause, scrubber, 4-speed pill group
+- `components/replay/ReplayLeaderboard.tsx` — euclidean-distance ranking (v1), framer-motion `<motion.div layout>` rows, updates every 30 frames
+- `routes/races.$season.$round.replay.tsx` — route at `/races/$season/$round/replay`, parallel loader, 4-state handling (loading/error/404/success)
+
+**Modified files**
+- `main.tsx` — registered `raceReplayRoute`
+- `routes/races.$season.$round.tsx` — added "Watch Replay" button linking to replay route
+- `api/types.ts` — extended with replay types
+
+**Design decisions**
+- Two-query gate (race-results + replay) via `Promise.all` in loader — both prefetched before render
+- `OffscreenCanvas` for static track layer; redrawn only on resize (debounced 200ms via ResizeObserver)
+- Trail fade: `rgba(15, 15, 20, 0.18)` per frame — ~1s fade, residual ghosts on hidden cars are acceptable (v1)
+- Leaderboard ranks by cumulative euclidean distance (v1 approximation; wrong for lapped/DNF; v2 will use lap counter)
+- `getTeamColor(team_id)` from `lib/team-colors.ts`; `team_color` API field ignored (always null)
+- Status != 0 drivers not rendered (GPS pre-lock (0,0) also hidden)
+- No interpolation between 250ms samples — 4Hz snap is sufficient for v1
+
+**Verified**
+- `npx tsc --noEmit` — 0 errors
+
+---
+
 ## 📋 Upcoming Milestones
 
 ### M2 — Pipelines Service _(COMPLETE)_
@@ -187,6 +333,10 @@
 | 2026-05-08 | `session.t0_date` raises DataNotLoadedError without `telemetry=True`        | FastF1 boolean check `if session.t0_date` also raises; wrap in try/except and fall back to session_start_ms=0                        |
 | 2026-05-08 | Alembic: blank `sqlalchemy.url` in alembic.ini; read DSN from env in env.py | ConfigParser `%(VAR)s` interpolation throws KeyError when value contains `://`; env read is the only safe approach                   |
 | 2026-05-08 | `psycopg2-binary` required alongside asyncpg                                | SQLAlchemy `create_engine` (sync; used only by Alembic) defaults to psycopg2; asyncpg is async-only                                 |
+| 2026-05-08 | FastF1 `session.pos_data` requires `telemetry=True` in FastF1 3.x           | pos_data load path is co-located with telemetry; `telemetry=False` leaves pos_data empty. Separate load function in fastf1_positions.py; fastf1_session.py unchanged |
+| 2026-05-08 | `_MissingLayout` exception propagates through `cached_or_compute` for dual-404 | cached_or_compute only avoids caching None returns; exceptions propagate normally. Allows "race not found" vs "replay not ingested" 404 without duplicate DB queries |
+| 2026-05-08 | GZipMiddleware inner, CORSMiddleware outer in stats main.py                  | `add_middleware` prepends; last call is outermost. GZip added before CORS so compression happens before CORS headers are attached    |
+| 2026-05-08 | pos_data keys are driver NUMBER strings, not 3-letter codes                  | FastF1 returns '44', '1' etc. Build number→driver_id bridge locally via session.results (has both DriverNumber and Abbreviation); driver_code_map module untouched |
 
 ---
 
@@ -214,12 +364,48 @@
 - **FastF1 `session.t0_date` requires `telemetry=True`** — property raises `DataNotLoadedError` when `telemetry=False`. Even `if session.t0_date:` triggers the error. Wrap all `t0_date` access in try/except and fall back to 0.
 - **FastF1 silently swallows some download errors** — `session.load()` may return without raising but leave `_laps=None`. Probe `len(session.laps)` immediately after load to surface `DataNotLoadedError` so tenacity retries.
 - **Starlette BackgroundTasks requires async function reference, not coroutine** — pass `add_task(fn, *args)`, never `add_task(asyncio.create_task, fn())`. The latter has no event loop in the threadpool context.
+- **`make alembic-upgrade` uses the alembic binary's own Python** — if you get `No module named 'psycopg2'` even after `pip3 install psycopg2-binary`, the alembic binary at `/Library/Frameworks/Python.framework/Versions/3.13/bin/alembic` uses a different interpreter. Fix: `/Library/Frameworks/Python.framework/Versions/3.13/bin/pip3 install psycopg2-binary`.
+- **FastF1 emits a burst of [0, 0] OnTrack samples at race start** — before GPS locks, the F1 timing system broadcasts position data with X=0, Y=0 at the first sample_at_ms (all 20 drivers, same timestamp). These get ingested into position_samples with status=0. Circuit layout derivation must filter `WHERE x_dm != 0 OR y_dm != 0` to avoid rdp collapsing everything to `[[0,0],[0,0]]`.
+- **rdp() returns numpy ndarray, not Python list** — `json.dumps(rdp_result)` raises TypeError. Always call `.tolist()` on the result before serialising.
+- **FastF1 `pos_data` requires `telemetry=True`** — position data load path is shared with telemetry in FastF1 3.x. `fastf1_positions.py` uses its own `_load_session_sync` (telemetry=True, weather=False) rather than the shared `fastf1_client.load_session` (which uses telemetry=False for lap-times ingest).
+- **`rdp` library for Douglas-Peucker** — added to pipelines `pyproject.toml`. `rdp(points, epsilon=5)` takes a list of `[x, y]` pairs and returns simplified list. epsilon=5 dm ≈ 0.5m tolerance.
 - **FastF1 cold download: 10–15 min per season** — first fetch hits the F1 timing API (no cache). Subsequent runs are instant file reads. Don't interpret long silence as a hang.
 - **`backfill_fastf1_historical` is manual-only** — not registered with APScheduler; trigger via `POST /jobs/backfill_fastf1_historical/trigger` with `{"params":{"season":2018}}` or `make pipelines-trigger-season SEASON=2018`.
+- **`ON CONFLICT DO NOTHING` locks in broken data permanently** — the first race ingested for a circuit determines its layout forever. If that race has bad data (e.g., 2018_02 with only 3 centerline points), subsequent ingests cannot fix it. Always use `ON CONFLICT DO UPDATE` for derived data that may need correction.
+- **Bbox must be computed from ALL drivers, not one driver's subset** — a single driver's partial lap may not cover the full track extent. Monaco bbox had max_x=0, max_y=0 because the leader's first 500 samples didn't span the full circuit. Use all 20 drivers' valid samples for bbox.
+- **FastF1 GPS data doesn't lock until ~10–16 minutes into session** — `sample_at_ms` starts at session open (including formation, pre-race procedures), but real GPS coordinates are all (0,0) until cars start moving. Lap-1 windows for centerline derivation must be relative to the first non-zero GPS timestamp, not to `MIN(sample_at_ms)`.
 
 ---
 
 ## 📚 Concepts Learned This Session
+
+### Session 11 — 2026-05-09 (Race Replay Data-Quality Recovery + UX Polish)
+
+- **Bbox derivation: all-driver aggregate vs single-driver subset** — computing bounding box from all 20 drivers' valid samples eliminates degenerate boxes where a single driver's partial lap misses track extremities.
+- **Deterministic layout derivation** — sorting driver candidates by `(clean_count DESC, driver_id ASC)` ensures re-ingestion produces byte-identical layouts. Without the tiebreaker, dict iteration order can vary.
+- **GPS lock delay in F1 timing data** — the F1 timing system starts broadcasting position samples at session open, but real GPS coordinates don't appear until cars begin their formation lap (~10-16 min). All pre-lock samples are (0,0) with status=0 (OnTrack). Any time-windowed query must anchor to the first non-zero GPS timestamp, not to `MIN(sample_at_ms)`.
+- **Canvas label anti-collision via proximity suppression** — instead of complex label placement algorithms, simply hide labels for cars within N pixels of a higher-positioned car. The leading car always shows; others reappear as gaps open. O(n²) but n=20 so negligible.
+- **Two-pass canvas rendering** — pass 1 computes positions and draws dots (order-independent); pass 2 draws labels with collision awareness (requires all positions computed). Separating the passes avoids look-ahead complexity.
+
+### Session 10 — 2026-05-09 (Race Replay Frontend Extensions / M2.5)
+
+- **`useReplayDerivedState` — single 500ms tick for all derived data** — one `setInterval(500)` computes per-driver position rank (distance-traveled) and current lap (cumulative-sum scan of `laps[]`) simultaneously. All consumers (leaderboard, tooltip, detail panel) read from the same snapshot; no duplicated intervals or stale drift.
+- **Canvas hit-testing via pixel positions ref** — `drawCars` returns a `Float32Array` of rendered dot pixel coordinates. On `mousemove`, hit-test against this array (squared-distance < 12²) rather than DOM elements. Compared to prev hovered idx before calling `setState` — avoids re-renders on every mouse pixel.
+- **Grid slot rendering before GPS lock** — before t=30s, (0,0) samples replaced with computed grid slots: `longitudinal = -N * 80dm`, `lateral = ±20dm` alternating, using start_finish heading unit vector for coordinate rotation. Pit-lane starts appear 50dm ahead + 80dm right.
+- **Freeze-at-last-valid for (0,0) after t=30s** — `Float32Array lastValidPos` buffer updated each frame with last non-zero GPS sample per driver. On (0,0) after formation, render from buffer instead of hiding. DNF drivers at 0.4 opacity with ✕ overlay.
+- **Stint detection skipping null compounds** — boundary = "previous non-null compound differs from current non-null." `null` entries (SC/VSC periods) don't fragment stints. Produces correct MEDIUM→HARD breakdown even across safety car laps.
+- **Fullscreen via `body[data-fullscreen]` CSS attribute** — `fullscreenchange` listener sets `document.body.setAttribute('data-fullscreen', 'true/false')`. CSS rule `body[data-fullscreen="true"] header { display: none }` hides site header without lifting state to React tree. Safari/Firefox vendor-prefix variants wrapped in try/catch.
+- **DriverDetailPanel is non-modal** — panel slides in alongside leaderboard (not replacing it; pushes layout right). Replay keeps playing while panel is open. ESC / X / click on same driver again closes it.
+
+### Session 8 — 2026-05-09 (Race Replay Frontend / M2.5)
+
+- **Two-layer canvas pattern** — off-screen `OffscreenCanvas` drawn once for the static track; visible canvas redraws each frame with trail-fade + `drawImage(trackLayer)` + car dots. Avoids re-rasterising a ~100-point path at 60fps.
+- **`ResizeObserver` over `window resize`** — fires when the element's box changes, not just the window. Essential inside flex layouts where the canvas container can resize without the window changing (e.g., sidebar collapse).
+- **RAF loop + typed arrays** — `requestAnimationFrame` loop reads `Int32Array`/`Uint8Array` for ~33k-sample per-driver position data. Random-access on typed arrays is ~10x faster than plain JS arrays; critical at 60fps × 20 drivers.
+- **Cursor-per-driver advance** — the clock advances each driver's cursor index independently: `while ((cursor + 1) * sampleIntervalMs < currentTimeMs) cursor++`. O(1) per frame once caught up; no binary search needed.
+- **Parallel loader prefetch** — `Promise.all([ensureQueryData(raceResults), ensureQueryData(replay)])` in the route loader means both queries complete before first render; no spinner flash on navigation.
+- **Leaderboard update cadence** — recomputing 20-driver euclidean-distance rankings at 60fps is wasteful; throttle to every 30 frames (~500ms). `framer-motion` `layout` prop on each row handles smooth position-change animation.
+- **Trail effect without per-car clearRect** — fill the entire canvas with `rgba(15, 15, 20, 0.18)` each frame, then overdraw the static track. Cars from previous frames fade out naturally (~1s). Attempting per-car clearRect would require tracking previous positions and is not worth the complexity for v1.
 
 ### Session 6 — 2026-05-08 (Pipelines Service / M2)
 
@@ -350,6 +536,21 @@ make alembic-downgrade                             # roll back one migration
 # Spot-check FastF1 data
 docker compose exec postgres psql -U f1 -d f1 \
   -c "SELECT compound, COUNT(*) FROM stats.lap_times WHERE race_id='2024_22' GROUP BY compound;"
+
+# Race Replay ingest (M2.5)
+make positions-trigger-race RACE=2024_22       # trigger one race
+make positions-trigger-season SEASON=2024      # trigger full season (manual after 2024_22 verified)
+
+# Verify position samples
+docker compose exec postgres psql -U f1 -d f1 \
+  -c "SELECT COUNT(*) FROM stats.position_samples WHERE race_id='2024_22';"
+
+# Verify circuit layout
+docker compose exec postgres psql -U f1 -d f1 \
+  -c "SELECT circuit_id, race_id_source FROM stats.circuit_layouts;"
+
+# Replay endpoint (gzip — pipe through gunzip or use Accept-Encoding)
+curl -s -H 'Accept-Encoding: gzip' http://localhost:8001/races/2024_22/replay-data | gunzip | jq '.duration_ms, (.drivers | length)'
 ```
 
 ---

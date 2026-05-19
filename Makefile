@@ -1,7 +1,7 @@
 include .env
 export
 
-.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade
+.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade positions-trigger-race positions-trigger-season
 
 help:
 	@echo "Available targets:"
@@ -28,6 +28,8 @@ help:
 	@echo "  make alembic-revision MSG='describe change' - create new migration"
 	@echo "  make alembic-upgrade  - apply pending migrations"
 	@echo "  make alembic-downgrade - roll back one migration"
+	@echo "  make positions-trigger-race RACE=2024_22 - ingest positions for one race"
+	@echo "  make positions-trigger-season SEASON=2024 - ingest positions for full season"
 
 up:
 	docker compose up -d
@@ -95,6 +97,18 @@ pipelines-trigger-job:
 	curl -s -X POST http://localhost:8002/jobs/$(JOB)/trigger \
 		-H 'Content-Type: application/json' \
 		-d '{"params":{}}' | python3 -m json.tool
+
+positions-trigger-race:
+	@if [ -z "$(RACE)" ]; then echo "Usage: make positions-trigger-race RACE=2024_22"; exit 1; fi
+	curl -s -X POST http://localhost:8002/jobs/fastf1_positions_ingest/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{"race_id":"$(RACE)"}}' | python3 -m json.tool
+
+positions-trigger-season:
+	@if [ -z "$(SEASON)" ]; then echo "Usage: make positions-trigger-season SEASON=2024"; exit 1; fi
+	curl -s -X POST http://localhost:8002/jobs/fastf1_positions_ingest/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{"season":$(SEASON)}}' | python3 -m json.tool
 
 alembic-revision:
 	cd services/pipelines && alembic revision -m "$(MSG)"

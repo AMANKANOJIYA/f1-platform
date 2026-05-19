@@ -40,6 +40,7 @@ async def _last_run(conn: asyncpg.Connection, source: str) -> asyncpg.Record | N
         "weekly_kaggle_refresh": "kaggle_bootstrap",
         "post_race_fastf1_ingestion": "fastf1_lap_times",
         "backfill_fastf1_historical": "fastf1_lap_times",
+        "fastf1_positions_ingest": "fastf1_positions",
     }
     src = source_map.get(source)
     if src is None:
@@ -71,6 +72,7 @@ async def get_job(job_id: str, conn: Annotated[asyncpg.Connection, Depends(get_d
         "weekly_kaggle_refresh": "kaggle_bootstrap",
         "post_race_fastf1_ingestion": "fastf1_lap_times",
         "backfill_fastf1_historical": "fastf1_lap_times",
+        "fastf1_positions_ingest": "fastf1_positions",
     }
     src = source_map.get(job_id, job_id)
     rows = await conn.fetch(
@@ -105,7 +107,7 @@ async def trigger_job(
 
     from app import db as db_module
     from jobs.base import ingestion_run
-    from jobs.ingestion import bootstrap_kaggle, fastf1_session
+    from jobs.ingestion import bootstrap_kaggle, fastf1_positions, fastf1_session
 
     pool = db_module._pool
 
@@ -148,5 +150,45 @@ async def trigger_job(
         if not season:
             raise HTTPException(status_code=422, detail="params.season is required for this job")
         background_tasks.add_task(_run_backfill, int(season))
+
+    elif job_id == "fastf1_positions_ingest":
+        race_id = body.params.get("race_id")
+        season = body.params.get("season")
+
+        if race_id:
+            async def _run_positions_race(r_id: str):
+                async with ingestion_run(pool, "fastf1_positions", run_id) as ctx:
+                    total = await fastf1_positions.ingest(r_id, pool)
+                    ctx.rows_loaded = total
+
+            background_tasks.add_task(_run_positions_race, race_id)
+
+        elif season:
+            async def _run_positions_season(ssn: int):
+                import asyncio as _aio
+                async with ingestion_run(pool, "fastf1_positions", run_id) as ctx:
+                    async with pool.acquire() as _conn:
+                        rows = await _conn.fetch(
+                            "SELECT race_id FROM stats.races WHERE season = $1 ORDER BY round",
+                            ssn,
+                        )
+                    total = 0
+                    for row in rows:
+                        try:
+                            total += await fastf1_positions.ingest(row["race_id"], pool)
+                        except Exception as exc:
+                            logger.warning(
+                                f"positions backfill: skipping {row['race_id']}: {exc}"
+                            )
+                        await _aio.sleep(2)  # polite delay between races
+                    ctx.rows_loaded = total
+
+            background_tasks.add_task(_run_positions_season, int(season))
+
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail="params.race_id or params.season is required for this job",
+            )
 
     return TriggerResponse(run_id=run_id, job_id=job_id)

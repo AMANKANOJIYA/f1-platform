@@ -52,3 +52,8 @@
     );
   }
 }
+
+/* Hide site header when replay is in fullscreen mode */
+body[data-fullscreen="true"] header {
+  display: none;
+}
