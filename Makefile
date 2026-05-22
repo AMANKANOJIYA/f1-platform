@@ -1,7 +1,7 @@
 include .env
 export
 
-.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade positions-trigger-race positions-trigger-season
+.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset reset-full reload backfill-all backfill-season monitor stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade positions-trigger-race positions-trigger-season predict-up predict-logs predict-health predict-models minio-console
 
 help:
 	@echo "Available targets:"
@@ -15,6 +15,11 @@ help:
 	@echo "  make restart         - restart all services"
 	@echo "  make bootstrap       - run data ingestion bootstrap (one-time setup)"
 	@echo "  make reset           - reset environment (down with volumes + up + bootstrap)"
+	@echo "  make reset-full      - full reset: wipe + rebuild + bootstrap + FastF1 backfill"
+	@echo "  make reload          - restart + bootstrap (keeps volumes / FastF1 cache)"
+	@echo "  make backfill-all    - backfill ALL FastF1 data 2018-2026 (laps+weather+pits+positions)"
+	@echo "  make backfill-season SEASON=2024 - backfill a single season"
+	@echo "  make monitor         - show backfill progress by season"
 	@echo "  make stats-logs      - tail stats service logs"
 	@echo "  make test SERVICE=stats - run tests for a service"
 	@echo "  make frontend        - start frontend development server"
@@ -30,6 +35,11 @@ help:
 	@echo "  make alembic-downgrade - roll back one migration"
 	@echo "  make positions-trigger-race RACE=2024_22 - ingest positions for one race"
 	@echo "  make positions-trigger-season SEASON=2024 - ingest positions for full season"
+	@echo "  make predict-up             - start predict service"
+	@echo "  make predict-logs           - tail predict service logs"
+	@echo "  make predict-health         - check predict service health"
+	@echo "  make predict-models         - list active models"
+	@echo "  make minio-console          - show MinIO console URL"
 
 up:
 	docker compose up -d
@@ -60,6 +70,35 @@ bootstrap:
 
 reset:
 	docker compose down -v && docker compose up -d && sleep 5 && $(MAKE) bootstrap
+
+reset-full:
+	@echo "=== Full reset: wipe volumes, rebuild, bootstrap, migrate, backfill FastF1 ==="
+	docker compose down -v
+	docker compose up -d --build
+	sleep 10
+	$(MAKE) bootstrap
+	@echo "=== Kaggle bootstrap done. Starting FastF1 backfill (this takes ~10-15 min per season) ==="
+	$(MAKE) pipelines-trigger-season SEASON=2024
+	@echo "=== Triggered 2024 backfill. Monitor with: make pipelines-logs ==="
+
+reload:
+	@echo "=== Reload: restart services + bootstrap (keeps volumes) ==="
+	docker compose up -d --build
+	sleep 8
+	$(MAKE) bootstrap
+	@echo "=== Kaggle data reloaded. FastF1 cache preserved in volume. ==="
+
+backfill-all:
+	@echo "=== Full backfill: all FastF1 data 2018-2026 (laps+weather+pits+positions) ==="
+	@echo "=== Runs one season at a time. Polls DB for completion. ~10-15 min/season. ==="
+	./scripts/backfill_all.sh
+
+backfill-season:
+	@if [ -z "$(SEASON)" ]; then echo "Usage: make backfill-season SEASON=2024"; exit 1; fi
+	./scripts/backfill_all.sh "$(SEASON)"
+
+monitor:
+	docker compose exec -T postgres psql -U f1 -d f1 < scripts/monitor_backfill.sql
 
 stats-logs:
 	docker compose logs -f stats
@@ -109,6 +148,21 @@ positions-trigger-season:
 	curl -s -X POST http://localhost:8002/jobs/fastf1_positions_ingest/trigger \
 		-H 'Content-Type: application/json' \
 		-d '{"params":{"season":$(SEASON)}}' | python3 -m json.tool
+
+predict-up:
+	docker compose up -d predict
+
+predict-logs:
+	docker compose logs -f predict
+
+predict-health:
+	curl -s http://localhost:8003/health | python3 -m json.tool
+
+predict-models:
+	curl -s http://localhost:8003/models | python3 -m json.tool
+
+minio-console:
+	@echo "MinIO Console: http://localhost:9001 (minioadmin/minioadmin)"
 
 alembic-revision:
 	cd services/pipelines && alembic revision -m "$(MSG)"

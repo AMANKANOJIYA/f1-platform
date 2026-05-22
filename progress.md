@@ -6,9 +6,9 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M2.5 — COMPLETE ✅ (Backend + Frontend + Extensions + Polish)
-**Last session date:** 2026-05-09 (Session 11 — Race Replay Data-Quality Recovery + UX Polish)
-**Next action:** Decide: M1.5 gap-fill (teams/circuits pages) or M3 (Predict Service + ML).
+**Active milestone:** M3 Session A — COMPLETE ✅ (Predict Service Infrastructure)
+**Last session date:** 2026-05-20 (Session 12 — M3 Session A Infrastructure)
+**Next action:** M3 Session B — feature computation + model training. Or M1.5 gap-fill (teams/circuits pages).
 
 ---
 
@@ -115,6 +115,31 @@
 **Verified end-to-end**
 - 2024_22 (Abu Dhabi): 938 lap rows (HARD 708, MEDIUM 220, SOFT 10), 143 weather samples, 41 pit stops ✓
 - `status: success`, `rows_loaded: 1122` in ingestion_runs ✓
+
+---
+
+### M3 Session A — Predict Service Infrastructure _(completed Session 12)_
+
+**MinIO**
+- `minio/minio:latest` added to docker-compose with S3 API (:9000) and console (:9001)
+- `minio-init` one-off creates `f1-platform-models` bucket on stack startup
+- Healthcheck: `mc ready local` (not curl — minio image may not include curl)
+
+**Alembic migration `0003_m3_predict_and_feature_store`**
+- `predict` schema: `model_metadata` (PK model_name+version, partial unique index `WHERE is_active=TRUE`), `prediction_log` (PK request_id, idx endpoint+time)
+- `pipelines` feature store: `feature_driver_circuit`, `feature_driver_circuit_compound`, `feature_circuit_season`, `feature_driver_form`
+- `pipelines.training_runs` — audit log for training jobs (analog to ingestion_runs)
+
+**Predict Service** (`services/predict/`, port 8003)
+- FastAPI with lifespan: asyncpg pool + Redis + MinIO (boto3) + ModelLoader background task
+- `ModelLoader`: polls `predict.model_metadata WHERE is_active=TRUE` every 5 min; graceful no-op when 0 active models (Session A state); clean task cancellation on shutdown
+- `minio_client.py`: boto3 S3 wrapper with `run_in_executor` for all sync calls
+- GZipMiddleware + CORSMiddleware + loguru JSON request logging (mirrors Stats)
+- Endpoints: `GET /health` (pg/redis/minio checks + loaded_models), `GET /models` (active list), `GET /models/{name}/history?limit=20`
+- Dependencies installed but unused: xgboost==2.0.3, joblib (ready for Session B)
+
+**Tests**: 4 integration tests (health 200, loaded_models empty, models empty, history empty)
+**Makefile**: `predict-up`, `predict-logs`, `predict-health`, `predict-models`, `minio-console`
 
 ---
 
@@ -275,12 +300,11 @@
 - Qualifying data inside race detail page
 - Cheaper to add after M2 patterns are established (~30 min each)
 
-### M3 — Predict Service + ML Model _(Week 4–5)_
+### M3 — Predict Service + ML Model
 
-- Lap-time prediction model
-- MinIO for model artifacts
-- Feature store tables in `pipelines` schema
-- `POST /predict/laptime` endpoint
+- ~~Session A: Infrastructure (MinIO, schemas, service scaffold)~~ ✅
+- Session B: Feature computation + model training (next)
+- Session C: `POST /predict/laptime` endpoint + frontend integration
 
 ### M4 — Simulator Service + Async Jobs _(Week 6–7)_
 
@@ -337,6 +361,10 @@
 | 2026-05-08 | `_MissingLayout` exception propagates through `cached_or_compute` for dual-404 | cached_or_compute only avoids caching None returns; exceptions propagate normally. Allows "race not found" vs "replay not ingested" 404 without duplicate DB queries |
 | 2026-05-08 | GZipMiddleware inner, CORSMiddleware outer in stats main.py                  | `add_middleware` prepends; last call is outermost. GZip added before CORS so compression happens before CORS headers are attached    |
 | 2026-05-08 | pos_data keys are driver NUMBER strings, not 3-letter codes                  | FastF1 returns '44', '1' etc. Build number→driver_id bridge locally via session.results (has both DriverNumber and Abbreviation); driver_code_map module untouched |
+| 2026-05-20 | MinIO bucket `f1-platform-models` for all M3+ model artifacts               | S3-compatible API; swap endpoint to AWS S3 for cloud deploy without code changes                                                     |
+| 2026-05-20 | Predict Service on port 8003 — separate from Stats (8001) and Pipelines (8002) | Schema-per-service: predict schema owned by Predict Service                                                                       |
+| 2026-05-20 | Partial unique index on `predict.model_metadata` enforces at-most-one active version per model_name | Promotion = atomic SQL transaction; DB guarantees consistency                                                        |
+| 2026-05-20 | Predict config uses `POSTGRES_DSN` (not individual host/port/user/pass)     | Matches pipelines pattern; simpler than stats' individual vars                                                                       |
 
 ---
 
@@ -374,6 +402,9 @@
 - **`ON CONFLICT DO NOTHING` locks in broken data permanently** — the first race ingested for a circuit determines its layout forever. If that race has bad data (e.g., 2018_02 with only 3 centerline points), subsequent ingests cannot fix it. Always use `ON CONFLICT DO UPDATE` for derived data that may need correction.
 - **Bbox must be computed from ALL drivers, not one driver's subset** — a single driver's partial lap may not cover the full track extent. Monaco bbox had max_x=0, max_y=0 because the leader's first 500 samples didn't span the full circuit. Use all 20 drivers' valid samples for bbox.
 - **FastF1 GPS data doesn't lock until ~10–16 minutes into session** — `sample_at_ms` starts at session open (including formation, pre-race procedures), but real GPS coordinates are all (0,0) until cars start moving. Lap-1 windows for centerline derivation must be relative to the first non-zero GPS timestamp, not to `MIN(sample_at_ms)`.
+- **2018 Italian GP missing lap data** — race metadata exists in `stats.races` but FastF1 raises `DataNotLoadedError` when ingesting lap_times for `race_id=2018_14`. Underlying FIA data unavailable from FastF1's source. Confirmed not a bug in our code. Training proceeds with 150 races instead of 151. ~0.7% data loss; negligible ML impact. Defensive fix needed in future polish: catch `DataNotLoadedError` per-race in `fastf1_session.ingest()`.
+- **boto3 is synchronous** — all S3 calls in Predict Service wrapped in `run_in_executor` to avoid blocking the async event loop. `minio_client.py` handles this transparently.
+- **ModelLoader must handle empty model_metadata gracefully** — on Session A startup, the `predict.model_metadata` table has 0 rows. The poll loop logs a debug message and sleeps; no crash, no error. This is the expected state until Session B populates the registry.
 
 ---
 
@@ -601,7 +632,7 @@ Today's goal: [SPECIFIC GOAL]
 | Chatbot p95                    | 3 s         | —                                    | —             |
 | Stats test count / coverage    | 70%+ cov    | 23 tests pass                        | Session 4     |
 | Frontend Lighthouse a11y       | ≥ 90        | _(verify)_                           | Session 5     |
-| Services up in compose         | 4 (Phase 1) | 5 (postgres, redis, stats, frontend, pipelines) | Session 6     |
+| Services up in compose         | 4 (Phase 1) | 7 (postgres, redis, minio, stats, pipelines, predict, frontend) | Session 12    |
 
 ---
 
