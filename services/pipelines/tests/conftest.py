@@ -20,7 +20,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app import db
 from app.scheduler import JOB_REGISTRY, scheduler
-from jobs.shared import driver_code_map, fastf1_client
+from jobs.shared import driver_code_map, fastf1_client, minio_client
 from app import config
 
 
@@ -31,6 +31,7 @@ async def client():
     await db.init_pool()
     fastf1_client.enable_cache(config.FASTF1_CACHE_DIR)
     await driver_code_map.load(db._pool)
+    minio_client.init_minio()
 
     # Start scheduler so APScheduler state is available (next_run_at etc.)
     if not scheduler.running:
@@ -43,6 +44,7 @@ async def client():
 
     if scheduler.running:
         scheduler.shutdown(wait=False)
+    minio_client.close_minio()
     await db.close_pool()
 
 
@@ -52,5 +54,7 @@ async def pool():
     await db.init_pool()
     fastf1_client.enable_cache(config.FASTF1_CACHE_DIR)
     await driver_code_map.load(db._pool)
+    minio_client.init_minio()
     yield db._pool
+    minio_client.close_minio()
     await db.close_pool()

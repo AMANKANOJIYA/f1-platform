@@ -37,6 +37,18 @@ JOB_REGISTRY: dict[str, dict] = {
         "name": "FastF1 Positions Ingestion",
         "schedule": None,   # manual trigger only; params: {race_id} or {season}
     },
+    "compute_features": {
+        "name": "Compute Feature Store",
+        "schedule": "cron: daily 03:00 UTC",
+    },
+    "train_laptime_model": {
+        "name": "Train Lap-Time Model (Layer 1)",
+        "schedule": None,   # manual trigger only
+    },
+    "train_racetime_model": {
+        "name": "Train Race-Time Model (Layer 2)",
+        "schedule": None,   # manual trigger only
+    },
 }
 
 
@@ -86,6 +98,27 @@ def register_jobs(pool) -> None:
 
     # backfill_fastf1_historical: manual trigger only — not added to APScheduler.
     # It appears in GET /jobs via JOB_REGISTRY; POST /jobs/{id}/trigger handles it.
+
+    # train_laptime_model and train_racetime_model: manual trigger only.
+
+    from jobs.features import compute_features
+
+    async def _compute_features():
+        run_id = f"compute_features_{_utcnow()}"
+        from jobs.base import ingestion_run
+        async with ingestion_run(pool, "compute_features", run_id) as ctx:
+            total = await compute_features.run(pool)
+            ctx.rows_loaded = total
+
+    scheduler.add_job(
+        _compute_features,
+        trigger="cron",
+        hour=3,
+        id="compute_features",
+        misfire_grace_time=600,
+        max_instances=1,
+        replace_existing=True,
+    )
 
 
 async def _latest_uningestd_race(pool) -> str | None:

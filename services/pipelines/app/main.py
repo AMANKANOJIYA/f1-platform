@@ -13,7 +13,7 @@ from loguru import logger
 from app import config, db
 from app.api import jobs, runs
 from app.scheduler import register_jobs, scheduler
-from jobs.shared import driver_code_map, fastf1_client
+from jobs.shared import driver_code_map, fastf1_client, minio_client
 
 
 @asynccontextmanager
@@ -29,6 +29,7 @@ async def lifespan(app: FastAPI):
     await db.init_pool()
     fastf1_client.enable_cache(config.FASTF1_CACHE_DIR)
     await driver_code_map.load(db._pool)
+    minio_client.init_minio()
 
     register_jobs(db._pool)
     scheduler.start()
@@ -42,6 +43,7 @@ async def lifespan(app: FastAPI):
     # ------------------------------------------------------------------
     logger.info("pipelines-service shutting down")
     scheduler.shutdown(wait=False)
+    minio_client.close_minio()
     await db.close_pool()
 
 

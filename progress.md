@@ -6,9 +6,9 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M3 Session A — COMPLETE ✅ (Predict Service Infrastructure)
-**Last session date:** 2026-05-20 (Session 12 — M3 Session A Infrastructure)
-**Next action:** M3 Session B — feature computation + model training. Or M1.5 gap-fill (teams/circuits pages).
+**Active milestone:** M3 Session B — COMPLETE ✅ (Training Pipelines)
+**Last session date:** 2026-05-22 (Session 13 — M3 Session B Training Pipelines)
+**Next action:** M3 Session C — predict endpoints + frontend integration. Or M1.5 gap-fill.
 
 ---
 
@@ -140,6 +140,50 @@
 
 **Tests**: 4 integration tests (health 200, loaded_models empty, models empty, history empty)
 **Makefile**: `predict-up`, `predict-logs`, `predict-health`, `predict-models`, `minio-console`
+
+---
+
+### M3 Session B — Training Pipelines _(completed Session 13)_
+
+**Feature Computation** (`jobs/features/compute_features.py`)
+- Single job computes all 4 feature store tables: `feature_driver_circuit`, `feature_driver_circuit_compound`, `feature_circuit_season`, `feature_driver_form`
+- Truncate-and-reload pattern (full recompute, not incremental) — correct because features change with every new race
+- `feature_driver_circuit`: median lap times dry/wet, fastest lap, career wins/podiums per (driver, circuit) pair. CTE-based SQL with `percentile_cont`, `FULL OUTER JOIN` between lap aggregates and career stats
+- `feature_driver_circuit_compound`: tire degradation via `regr_slope(time_ms, tire_life)`, median pace at tire ages 0/5/10/20. HAVING COUNT >= 5 filter
+- `feature_circuit_season`: field percentiles (p10/p50/p90 dry lap times), typical race distance. Dry laps only (majority-vote weather classification)
+- `feature_driver_form`: computed in Python (rolling 3-race windows). Recent avg position, finish rate, championship position from cumulative points
+- Registered as daily 03:00 UTC cron + manual trigger via API
+
+**Layer 1 — Lap-Time Model** (`jobs/training/train_laptime.py`)
+- XGBoost regressor, 16 features (driver age, circuit stats, tire life, compound dummies, weather, field percentiles, driver form)
+- Variant C time-based split: train 2018-2024 + most of 2025, val = last 3 races of 2025, test = 2026
+- Hyperparameters as specified: n_estimators=500, max_depth=5, lr=0.05, early_stopping on val set
+- Sanity checks: hard > soft, wet > dry, prediction range 40-200s
+- Promotion gate: MAPE improvement >0.05%, sanity pass, no per-segment regression >0.5%
+- Bootstrap: first model always promoted
+
+**Layer 2 — Race-Time Model** (`jobs/training/train_racetime.py`)
+- XGBoost regressor, 12 features (grid, qualifying gap to pole, expected laps, actual avg lap, driver form, weather, pit stop heuristic)
+- Uses ACTUAL avg_lap_ms from lap_times (ground truth), NOT Layer 1 predictions. Stacking discipline: train on truth, serve with predictions.
+- Same split/promotion/sanity pattern as Layer 1
+- Expected pit stop count: hardcoded heuristic by circuit_id (Monaco=1, Spa=2, etc.)
+
+**Shared Training Infrastructure**
+- `training_run()` context manager in `jobs/base.py` — writes to `pipelines.training_runs` (status, metrics_json, output_version, promoted)
+- `promotion.py`: `should_promote()` gate (bootstrap/MAPE/sanity/segment) + `save_and_maybe_promote()` (MinIO upload + atomic DB swap)
+- `evaluation.py`: metrics (MAE, RMSE, R2, MAPE) + sanity check framework
+- `splits.py`: Variant C split + walk-forward cross-validation folds
+- `feature_engineering.py`: SQL-based feature assembly (joins lap_times + all 4 feature tables + weather + drivers)
+- `jobs/shared/minio_client.py`: boto3 S3 wrapper for pipelines (mirrors predict service pattern)
+
+**Config + Docker**
+- Added xgboost, scikit-learn, joblib, boto3 to pipelines dependencies
+- Added MINIO_* env vars to pipelines config + docker-compose (with depends_on minio)
+- MinIO client initialized in pipelines lifespan
+
+**Makefile**: `features-compute`, `train-laptime`, `train-laptime-walkforward`, `train-racetime`, `train-racetime-walkforward`
+
+**Tests**: 5 feature computation tests (table population, uniqueness, sample_count filter, idempotency, championship_position), 4 laptime training tests (completion, training_run record, bootstrap promotion, no-regression second run), 4 racetime training tests (completion, training_run record, bootstrap promotion, MinIO artifacts)
 
 ---
 
@@ -303,8 +347,8 @@
 ### M3 — Predict Service + ML Model
 
 - ~~Session A: Infrastructure (MinIO, schemas, service scaffold)~~ ✅
-- Session B: Feature computation + model training (next)
-- Session C: `POST /predict/laptime` endpoint + frontend integration
+- ~~Session B: Feature computation + model training~~ ✅
+- Session C: `POST /predict/laptime` endpoint + frontend integration (next)
 
 ### M4 — Simulator Service + Async Jobs _(Week 6–7)_
 
@@ -365,6 +409,16 @@
 | 2026-05-20 | Predict Service on port 8003 — separate from Stats (8001) and Pipelines (8002) | Schema-per-service: predict schema owned by Predict Service                                                                       |
 | 2026-05-20 | Partial unique index on `predict.model_metadata` enforces at-most-one active version per model_name | Promotion = atomic SQL transaction; DB guarantees consistency                                                        |
 | 2026-05-20 | Predict config uses `POSTGRES_DSN` (not individual host/port/user/pass)     | Matches pipelines pattern; simpler than stats' individual vars                                                                       |
+| 2026-05-22 | Feature computation: truncate-and-reload, not incremental                    | Features change with every new race; full recompute is simpler, correct, and fast enough (~2-5 min)                                  |
+| 2026-05-22 | Weather classification: majority-vote boolean per race                       | stats.weather.rainfall is BOOLEAN, not mm. Per-race majority vote (>50% of samples with rainfall=TRUE → wet race) is a robust proxy |
+| 2026-05-22 | Variant C time-based split, never random                                     | Random split leaks future data into training; Variant C holds out the most recent season for realistic evaluation                     |
+| 2026-05-22 | Hyperparameters: friendly defaults, no grid search                           | Small data (2.5k race-level, 150k lap-level) makes grid search overfit; sensible defaults from XGBoost documentation                 |
+| 2026-05-22 | NaN sentinel: -1 for all missing values                                      | XGBoost handles missing natively but explicit -1 is safer; Session C predict endpoints MUST fill the same way                        |
+| 2026-05-22 | Both promoted and non-promoted models saved to MinIO + DB                    | History retention; non-promoted models have is_active=FALSE. Allows post-hoc analysis of training trajectory                         |
+| 2026-05-22 | Compound encoding: label map with historical compounds → modern equivalents  | ULTRASOFT/SUPERSOFT/HYPERSOFT → SOFT, SUPERHARD → HARD. Reduces cardinality while preserving relative pace                           |
+| 2026-05-22 | expected_pit_stop_count: hardcoded heuristic by circuit_id                   | No clean pit strategy data available; Monaco/Hungary=1, most others=2. Default 2 for unknown circuits                                |
+| 2026-05-22 | is_safety_car_lap feature deferred to M4                                     | No SC flag in lap_times; constant-0 would be misleading. Deferred until race_events tables populated in M4                           |
+| 2026-05-22 | Promotion runs INSIDE training_run context (atomicity)                       | MinIO upload + DB swap must complete before context exit writes metrics; prevents orphaned training_runs entries                      |
 
 ---
 
@@ -405,10 +459,27 @@
 - **2018 Italian GP missing lap data** — race metadata exists in `stats.races` but FastF1 raises `DataNotLoadedError` when ingesting lap_times for `race_id=2018_14`. Underlying FIA data unavailable from FastF1's source. Confirmed not a bug in our code. Training proceeds with 150 races instead of 151. ~0.7% data loss; negligible ML impact. Defensive fix needed in future polish: catch `DataNotLoadedError` per-race in `fastf1_session.ingest()`.
 - **boto3 is synchronous** — all S3 calls in Predict Service wrapped in `run_in_executor` to avoid blocking the async event loop. `minio_client.py` handles this transparently.
 - **ModelLoader must handle empty model_metadata gracefully** — on Session A startup, the `predict.model_metadata` table has 0 rows. The poll loop logs a debug message and sleeps; no crash, no error. This is the expected state until Session B populates the registry.
+- **Feature leakage in `feature_driver_circuit`** — v1 computes features from ALL historical data, including test set races. Acceptable for aggregate career stats; v2 should compute features as-of each race date for strict temporal correctness.
+- **Historical compound names** — pre-2019 F1 used ULTRASOFT, SUPERSOFT, HYPERSOFT, SUPERHARD. Compound map in `feature_engineering.py` maps these to modern equivalents (SOFT/HARD). One-hot encoding creates columns for all variants seen in data.
+- **`race_time_ms` NULL for non-lead-lap finishers** — Layer 2 training excludes these rows. Training set is ~2500 rows (vs ~150k for Layer 1). Smaller data = higher variance in MAPE.
+- **NULL `dob` for historical drivers** — ~150 pre-1990 drivers have NULL dob. `driver_career_age_years` filled with -1 sentinel. XGBoost handles this natively.
+- **is_safety_car_lap deferred to M4** — no SC flag available in `stats.lap_times`. Feature dropped from v1 feature set (was constant-0, misleading). Will be added when `stats.race_events_safety_cars` is populated in M4.
+- **Feature computation must run BEFORE training** — `make features-compute` populates the feature store; `make train-laptime` and `make train-racetime` depend on non-empty feature tables. Sequence: features → laptime → racetime.
+- **Race-data-scope bug class** — any SQL or Python code reading from `stats.results`, `stats.qualifying`, or other historical tables should be scoped to `race_id IN (SELECT DISTINCT race_id FROM stats.lap_times)` or equivalent. Fixed three times now: `_compute_driver_circuit` (career CTE), `_compute_driver_form` (initial query), and `_RACETIME_SQL`. Audit any future code accessing these tables for this same bug.
 
 ---
 
 ## 📚 Concepts Learned This Session
+
+### Session 13 — 2026-05-22 (M3 Session B — Training Pipelines)
+
+- **Hyperparameter tuning: friendly defaults > grid search on small data** — with 2.5k race-level samples, grid search overfits to the validation fold. XGBoost's documentation defaults (max_depth=5, lr=0.05, subsample=0.8) are robust enough. Save grid search for 100k+ datasets.
+- **Target encoding via feature store for high-cardinality categoricals** — instead of one-hot encoding 78 circuit_ids, use the feature store's `field_median_lap_dry_ms` as a continuous proxy. Preserves information without exploding dimensionality.
+- **Multi-criteria promotion gates (MAPE + sanity + per-segment)** — a model can improve overall MAPE while regressing on wet-weather predictions. Per-segment gates catch this. Sanity checks (hard > soft, wet > dry) catch catastrophic failures that MAPE averages away.
+- **Model registry atomic swaps via partial unique index** — `CREATE UNIQUE INDEX ... WHERE is_active = TRUE` on `(model_name)` guarantees at-most-one active version per model at the DB level. The promotion transaction deactivates the old, inserts the new — no window of zero or two active models.
+- **Stacking discipline: train on truth, serve with predictions** — Layer 2 uses ACTUAL avg_lap_ms from `stats.lap_times` during training, but at serving time (Session C) will use Layer 1's PREDICTED avg_lap_ms. This avoids compounding prediction errors during training while allowing the production stack to work without ground-truth lap data.
+- **NaN sentinel consistency across train and serve** — using -1 for missing values during training means the predict endpoints (Session C) MUST also fill missing request-time features with -1, not 0 or NaN. Documented as a non-negotiable for Session C.
+- **Weather as race-level aggregate, not per-lap** — joining each lap to its nearest weather sample requires cumulative lap-time computation. For v1, per-race averages (AVG air_temp_c, majority-vote rainfall) are simpler and sufficient. Weather doesn't change dramatically within a race.
 
 ### Session 11 — 2026-05-09 (Race Replay Data-Quality Recovery + UX Polish)
 
@@ -582,6 +653,30 @@ docker compose exec postgres psql -U f1 -d f1 \
 
 # Replay endpoint (gzip — pipe through gunzip or use Accept-Encoding)
 curl -s -H 'Accept-Encoding: gzip' http://localhost:8001/races/2024_22/replay-data | gunzip | jq '.duration_ms, (.drivers | length)'
+
+# M3 Session B: Feature computation + model training
+make features-compute                                # populate feature store (run FIRST)
+make train-laptime                                   # train Layer 1 lap-time model
+make train-laptime-walkforward                       # train with walk-forward CV (slow)
+make train-racetime                                  # train Layer 2 race-time model
+make train-racetime-walkforward                      # train with walk-forward CV
+
+# Verify feature store
+docker compose exec postgres psql -U f1 -d f1 -c "
+  SELECT
+    (SELECT COUNT(*) FROM pipelines.feature_driver_circuit) AS dc,
+    (SELECT COUNT(*) FROM pipelines.feature_driver_circuit_compound) AS dcc,
+    (SELECT COUNT(*) FROM pipelines.feature_circuit_season) AS cs,
+    (SELECT COUNT(*) FROM pipelines.feature_driver_form) AS df;"
+
+# Verify models
+docker compose exec postgres psql -U f1 -d f1 -c "
+  SELECT model_name, version, is_active,
+         metrics_json->>'mape' AS mape,
+         metrics_json->>'mae_ms' AS mae_ms
+  FROM predict.model_metadata
+  ORDER BY trained_at_ms DESC;"
+make predict-models                                  # should show both laptime + racetime active
 ```
 
 ---

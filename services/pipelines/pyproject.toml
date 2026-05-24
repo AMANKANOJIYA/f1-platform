@@ -30,6 +30,11 @@ dependencies = [
     "loguru>=0.7",
     "python-dotenv>=1.0",
     "httpx>=0.27",
+    # ML training (M3 Session B)
+    "xgboost>=2.0",
+    "scikit-learn>=1.4",
+    "joblib>=1.3",
+    "boto3>=1.34",
 ]
 
 [project.optional-dependencies]

@@ -17,6 +17,11 @@ PIPELINES_SERVICE_PORT: int = int(os.environ.get("PIPELINES_SERVICE_PORT", "8002
 PIPELINES_TIMEZONE: str = os.environ.get("PIPELINES_TIMEZONE", "UTC")
 FASTF1_CACHE_DIR: str = os.environ.get("FASTF1_CACHE_DIR", "/var/cache/fastf1")
 
+MINIO_ENDPOINT: str = os.environ.get("MINIO_ENDPOINT", "http://localhost:9000")
+MINIO_ACCESS_KEY: str = os.environ.get("MINIO_ACCESS_KEY", "minioadmin")
+MINIO_SECRET_KEY: str = os.environ.get("MINIO_SECRET_KEY", "minioadmin")
+MINIO_BUCKET: str = os.environ.get("MINIO_BUCKET", "f1-platform-models")
+
 
 def get_db_dsn() -> str:
     return (

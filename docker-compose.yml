@@ -67,12 +67,18 @@ services:
       PIPELINES_SERVICE_PORT: 8002
       PIPELINES_TIMEZONE: UTC
       FASTF1_CACHE_DIR: /var/cache/fastf1
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: f1-platform-models
     volumes:
       - fastf1_cache:/var/cache/fastf1
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      minio:
         condition: service_healthy
     restart: unless-stopped
 

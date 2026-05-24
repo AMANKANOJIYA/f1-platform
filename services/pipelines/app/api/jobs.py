@@ -35,14 +35,27 @@ def _job_summary(job_id: str, last_run: asyncpg.Record | None) -> JobSummary:
     )
 
 
+_TRAINING_JOB_NAMES = {
+    "train_laptime_model": "train_laptime",
+    "train_racetime_model": "train_racetime",
+}
+
+_INGESTION_SOURCE_MAP = {
+    "weekly_kaggle_refresh": "kaggle_bootstrap",
+    "post_race_fastf1_ingestion": "fastf1_lap_times",
+    "backfill_fastf1_historical": "fastf1_lap_times",
+    "fastf1_positions_ingest": "fastf1_positions",
+    "compute_features": "compute_features",
+}
+
+
 async def _last_run(conn: asyncpg.Connection, source: str) -> asyncpg.Record | None:
-    source_map = {
-        "weekly_kaggle_refresh": "kaggle_bootstrap",
-        "post_race_fastf1_ingestion": "fastf1_lap_times",
-        "backfill_fastf1_historical": "fastf1_lap_times",
-        "fastf1_positions_ingest": "fastf1_positions",
-    }
-    src = source_map.get(source)
+    if source in _TRAINING_JOB_NAMES:
+        return await conn.fetchrow(
+            "SELECT status FROM pipelines.training_runs WHERE job_name = $1 ORDER BY started_at_ms DESC LIMIT 1",
+            _TRAINING_JOB_NAMES[source],
+        )
+    src = _INGESTION_SOURCE_MAP.get(source)
     if src is None:
         return None
     return await conn.fetchrow(
@@ -68,24 +81,33 @@ async def get_job(job_id: str, conn: Annotated[asyncpg.Connection, Depends(get_d
     lr = await _last_run(conn, job_id)
     summary = _job_summary(job_id, lr)
 
-    source_map = {
-        "weekly_kaggle_refresh": "kaggle_bootstrap",
-        "post_race_fastf1_ingestion": "fastf1_lap_times",
-        "backfill_fastf1_historical": "fastf1_lap_times",
-        "fastf1_positions_ingest": "fastf1_positions",
-    }
-    src = source_map.get(job_id, job_id)
-    rows = await conn.fetch(
-        """
-        SELECT run_id, source, status, started_at_ms, finished_at_ms,
-               rows_loaded, error_message
-        FROM pipelines.ingestion_runs
-        WHERE source = $1
-        ORDER BY started_at_ms DESC
-        LIMIT 10
-        """,
-        src,
-    )
+    if job_id in _TRAINING_JOB_NAMES:
+        job_name = _TRAINING_JOB_NAMES[job_id]
+        rows = await conn.fetch(
+            """
+            SELECT run_id, job_name AS source, status, started_at_ms,
+                   completed_at_ms AS finished_at_ms,
+                   NULL::integer AS rows_loaded, error_message
+            FROM pipelines.training_runs
+            WHERE job_name = $1
+            ORDER BY started_at_ms DESC
+            LIMIT 10
+            """,
+            job_name,
+        )
+    else:
+        src = _INGESTION_SOURCE_MAP.get(job_id, job_id)
+        rows = await conn.fetch(
+            """
+            SELECT run_id, source, status, started_at_ms, finished_at_ms,
+                   rows_loaded, error_message
+            FROM pipelines.ingestion_runs
+            WHERE source = $1
+            ORDER BY started_at_ms DESC
+            LIMIT 10
+            """,
+            src,
+        )
 
     return JobDetail(
         **summary.model_dump(),
@@ -190,5 +212,32 @@ async def trigger_job(
                 status_code=422,
                 detail="params.race_id or params.season is required for this job",
             )
+
+    elif job_id == "compute_features":
+        async def _run_compute_features():
+            from jobs.features import compute_features
+            async with ingestion_run(pool, "compute_features", run_id) as ctx:
+                total = await compute_features.run(pool)
+                ctx.rows_loaded = total
+
+        background_tasks.add_task(_run_compute_features)
+
+    elif job_id == "train_laptime_model":
+        wf = bool(body.params.get("walk_forward", False))
+
+        async def _run_train_laptime(walk_forward: bool):
+            from jobs.training import train_laptime
+            await train_laptime.run(pool, walk_forward=walk_forward)
+
+        background_tasks.add_task(_run_train_laptime, wf)
+
+    elif job_id == "train_racetime_model":
+        wf = bool(body.params.get("walk_forward", False))
+
+        async def _run_train_racetime(walk_forward: bool):
+            from jobs.training import train_racetime
+            await train_racetime.run(pool, walk_forward=walk_forward)
+
+        background_tasks.add_task(_run_train_racetime, wf)
 
     return TriggerResponse(run_id=run_id, job_id=job_id)

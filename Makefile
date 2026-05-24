@@ -1,7 +1,7 @@
 include .env
 export
 
-.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset reset-full reload backfill-all backfill-season monitor stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade positions-trigger-race positions-trigger-season predict-up predict-logs predict-health predict-models minio-console
+.PHONY: help up down down-clean logs ps psql redis-cli restart bootstrap reset reset-full reload backfill-all backfill-season monitor stats-logs test frontend frontend-install frontend-build frontend-logs pipelines-logs pipelines-trigger alembic-revision alembic-upgrade alembic-downgrade positions-trigger-race positions-trigger-season predict-up predict-logs predict-health predict-models minio-console features-compute train-laptime train-laptime-walkforward train-racetime train-racetime-walkforward
 
 help:
 	@echo "Available targets:"
@@ -163,6 +163,30 @@ predict-models:
 
 minio-console:
 	@echo "MinIO Console: http://localhost:9001 (minioadmin/minioadmin)"
+
+# --- M3 Session B: Feature computation + model training ---
+
+features-compute:
+	@curl -s -X POST http://localhost:8002/jobs/compute_features/trigger \
+		-H 'Content-Type: application/json' -d '{"params":{}}' | python3 -m json.tool
+
+train-laptime:
+	@curl -s -X POST http://localhost:8002/jobs/train_laptime_model/trigger \
+		-H 'Content-Type: application/json' -d '{"params":{}}' | python3 -m json.tool
+
+train-laptime-walkforward:
+	@curl -s -X POST http://localhost:8002/jobs/train_laptime_model/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{"walk_forward":true}}' | python3 -m json.tool
+
+train-racetime:
+	@curl -s -X POST http://localhost:8002/jobs/train_racetime_model/trigger \
+		-H 'Content-Type: application/json' -d '{"params":{}}' | python3 -m json.tool
+
+train-racetime-walkforward:
+	@curl -s -X POST http://localhost:8002/jobs/train_racetime_model/trigger \
+		-H 'Content-Type: application/json' \
+		-d '{"params":{"walk_forward":true}}' | python3 -m json.tool
 
 alembic-revision:
 	cd services/pipelines && alembic revision -m "$(MSG)"
