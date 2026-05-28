@@ -9,7 +9,7 @@ import { ErrorState } from '@/components/states/ErrorState'
 import { EmptyState } from '@/components/states/EmptyState'
 import { SkeletonTable } from '@/components/states/SkeletonTable'
 import { Skeleton } from '@/components/ui/Skeleton'
-import { ChevronLeft, Clapperboard } from 'lucide-react'
+import { ChevronLeft, Clapperboard, Cpu } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 
 const CURRENT_YEAR = new Date().getFullYear()
@@ -68,10 +68,20 @@ function RaceDetailPage() {
           <RaceHeader race={race} />
 
           {race.results.length === 0 ? (
-            <EmptyState
-              message="No results available yet"
-              hint="Results are published after the race is complete."
-            />
+            <div className="flex flex-col gap-4">
+              <EmptyState
+                message="No results available yet"
+                hint="Results are published after the race is complete."
+              />
+              <div className="flex justify-center">
+                <Button variant="outline" size="sm" asChild>
+                  <Link to="/predict/$season/$round" params={{ season, round }}>
+                    <Cpu className="h-4 w-4 mr-1.5" />
+                    Predict this race
+                  </Link>
+                </Button>
+              </div>
+            </div>
           ) : (
             <div className="flex flex-col gap-3">
               <div className="flex items-center justify-between">
@@ -81,12 +91,20 @@ function RaceDetailPage() {
                     {race.results.length} classified
                   </span>
                 </h2>
-                <Button variant="outline" size="sm" asChild>
-                  <Link to="/races/$season/$round/replay" params={{ season, round }}>
-                    <Clapperboard className="h-4 w-4 mr-1.5" />
-                    Watch Replay
-                  </Link>
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" size="sm" asChild>
+                    <Link to="/predict/$season/$round" params={{ season, round }}>
+                      <Cpu className="h-4 w-4 mr-1.5" />
+                      {race.results.length > 0 ? 'Compare with prediction' : 'Predict this race'}
+                    </Link>
+                  </Button>
+                  <Button variant="outline" size="sm" asChild>
+                    <Link to="/races/$season/$round/replay" params={{ season, round }}>
+                      <Clapperboard className="h-4 w-4 mr-1.5" />
+                      Watch Replay
+                    </Link>
+                  </Button>
+                </div>
               </div>
               <RaceResultsTable results={race.results} />
             </div>

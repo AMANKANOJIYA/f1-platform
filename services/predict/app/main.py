@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 
 from . import cache, config, db, minio_client
-from .api import health, models
+from .api import health, models, predictions
 from .model_loader import ModelLoader
 
 
@@ -54,6 +54,7 @@ app = FastAPI(
 
 app.include_router(health.router)
 app.include_router(models.router)
+app.include_router(predictions.router)
 
 
 @app.middleware("http")
@@ -91,7 +92,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://localhost:5173"],
+    allow_origin_regex=r"^http://localhost:\d+$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

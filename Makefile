@@ -188,6 +188,23 @@ train-racetime-walkforward:
 		-H 'Content-Type: application/json' \
 		-d '{"params":{"walk_forward":true}}' | python3 -m json.tool
 
+# --- M3 Session C: Prediction endpoints ---
+
+predict-race-winner:
+	@curl -s http://localhost:8003/predict/race/2026_01/winner | python3 -m json.tool
+
+predict-race-podium:
+	@curl -s http://localhost:8003/predict/race/2026_01/podium | python3 -m json.tool
+
+predict-race-full:
+	@curl -s http://localhost:8003/predict/race/2026_01/full | python3 -m json.tool
+
+predict-laptime-sample:
+	@curl -s -X POST http://localhost:8003/predict/laptime \
+		-H 'Content-Type: application/json' \
+		-d '{"driver_id":"max_verstappen","circuit_id":"silverstone","compound":"MEDIUM","tire_age_laps":15,"lap_number":25,"is_dry":true,"air_temp_c":22,"track_temp_c":35}' \
+		| python3 -m json.tool
+
 alembic-revision:
 	cd services/pipelines && alembic revision -m "$(MSG)"
 

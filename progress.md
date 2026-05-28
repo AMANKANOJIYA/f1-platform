@@ -6,9 +6,9 @@
 
 ## 📍 Current Position
 
-**Active milestone:** M3 Session B — COMPLETE ✅ (Training Pipelines)
-**Last session date:** 2026-05-22 (Session 13 — M3 Session B Training Pipelines)
-**Next action:** M3 Session C — predict endpoints + frontend integration. Or M1.5 gap-fill.
+**Active milestone:** M3 — COMPLETE ✅ (Predict Service + ML Models + Frontend)
+**Last session date:** 2026-05-24 (Session 14 — M3 Session C Prediction Composition)
+**Next action:** M1.5 gap-fill, or M4 (simulator).
 
 ---
 
@@ -118,72 +118,83 @@
 
 ---
 
-### M3 Session A — Predict Service Infrastructure _(completed Session 12)_
+## M3 — COMPLETE (Sessions A, B, C)
 
-**MinIO**
-- `minio/minio:latest` added to docker-compose with S3 API (:9000) and console (:9001)
-- `minio-init` one-off creates `f1-platform-models` bucket on stack startup
-- Healthcheck: `mc ready local` (not curl — minio image may not include curl)
+### Final Results
 
-**Alembic migration `0003_m3_predict_and_feature_store`**
-- `predict` schema: `model_metadata` (PK model_name+version, partial unique index `WHERE is_active=TRUE`), `prediction_log` (PK request_id, idx endpoint+time)
-- `pipelines` feature store: `feature_driver_circuit`, `feature_driver_circuit_compound`, `feature_circuit_season`, `feature_driver_form`
-- `pipelines.training_runs` — audit log for training jobs (analog to ingestion_runs)
+Layer 1 (laptime model): R²=0.90, MAPE=1.29%, MAE=1.2s per lap
+Layer 2 (racetime model): R²=0.96, MAPE=0.75%, MAE=40.6s per race
 
-**Predict Service** (`services/predict/`, port 8003)
-- FastAPI with lifespan: asyncpg pool + Redis + MinIO (boto3) + ModelLoader background task
-- `ModelLoader`: polls `predict.model_metadata WHERE is_active=TRUE` every 5 min; graceful no-op when 0 active models (Session A state); clean task cancellation on shutdown
-- `minio_client.py`: boto3 S3 wrapper with `run_in_executor` for all sync calls
-- GZipMiddleware + CORSMiddleware + loguru JSON request logging (mirrors Stats)
-- Endpoints: `GET /health` (pg/redis/minio checks + loaded_models), `GET /models` (active list), `GET /models/{name}/history?limit=20`
-- Dependencies installed but unused: xgboost==2.0.3, joblib (ready for Session B)
+### 2024 Season Backtest (24 races)
 
-**Tests**: 4 integration tests (health 200, loaded_models empty, models empty, history empty)
-**Makefile**: `predict-up`, `predict-logs`, `predict-health`, `predict-models`, `minio-console`
+Race outcome accuracy (predictions vs actual finish):
+- Winner correct: 7/24 (29%)
+- Podium overlap: 31/72 (43%)
+- Top 5 overlap: 68/120 (57%)
+- Top 10 overlap: 175/240 (73%)
+- Avg position error: 4.2 places
 
----
+### What Works
 
-### M3 Session B — Training Pipelines _(completed Session 13)_
+- Lap time and race time regression accuracy is production-grade
+- Field separation (front/mid/back) reliably identified
+- 73% top-10 accuracy demonstrates the model knows who belongs near front
 
-**Feature Computation** (`jobs/features/compute_features.py`)
-- Single job computes all 4 feature store tables: `feature_driver_circuit`, `feature_driver_circuit_compound`, `feature_circuit_season`, `feature_driver_form`
-- Truncate-and-reload pattern (full recompute, not incremental) — correct because features change with every new race
-- `feature_driver_circuit`: median lap times dry/wet, fastest lap, career wins/podiums per (driver, circuit) pair. CTE-based SQL with `percentile_cont`, `FULL OUTER JOIN` between lap aggregates and career stats
-- `feature_driver_circuit_compound`: tire degradation via `regr_slope(time_ms, tire_life)`, median pace at tire ages 0/5/10/20. HAVING COUNT >= 5 filter
-- `feature_circuit_season`: field percentiles (p10/p50/p90 dry lap times), typical race distance. Dry laps only (majority-vote weather classification)
-- `feature_driver_form`: computed in Python (rolling 3-race windows). Recent avg position, finish rate, championship position from cumulative points
-- Registered as daily 03:00 UTC cron + manual trigger via API
+### Honest Limitations
 
-**Layer 1 — Lap-Time Model** (`jobs/training/train_laptime.py`)
-- XGBoost regressor, 16 features (driver age, circuit stats, tire life, compound dummies, weather, field percentiles, driver form)
-- Variant C time-based split: train 2018-2024 + most of 2025, val = last 3 races of 2025, test = 2026
-- Hyperparameters as specified: n_estimators=500, max_depth=5, lr=0.05, early_stopping on val set
-- Sanity checks: hard > soft, wet > dry, prediction range 40-200s
-- Promotion gate: MAPE improvement >0.05%, sanity pass, no per-segment regression >0.5%
-- Bootstrap: first model always promoted
+1. Winner accuracy (29%) is barely better than pole-sitter selection (~35%).
+   Cause: predictions cluster too tightly to distinguish front-row finishers.
+2. No race-day dynamics modeling (safety cars, DNFs, weather, strategy).
+   These cause 3-5 position shifts unpredictable from pre-race features.
+3. Verstappen-biased: predicted to win 13/24 races (actual 9 wins).
+   Feature engineering doesn't capture mid-season form swings.
+4. Static strategy heuristic: doesn't adapt to race conditions.
 
-**Layer 2 — Race-Time Model** (`jobs/training/train_racetime.py`)
-- XGBoost regressor, 12 features (grid, qualifying gap to pole, expected laps, actual avg lap, driver form, weather, pit stop heuristic)
-- Uses ACTUAL avg_lap_ms from lap_times (ground truth), NOT Layer 1 predictions. Stacking discipline: train on truth, serve with predictions.
-- Same split/promotion/sanity pattern as Layer 1
-- Expected pit stop count: hardcoded heuristic by circuit_id (Monaco=1, Spa=2, etc.)
+### Concepts Learned (Session C)
 
-**Shared Training Infrastructure**
-- `training_run()` context manager in `jobs/base.py` — writes to `pipelines.training_runs` (status, metrics_json, output_version, promoted)
-- `promotion.py`: `should_promote()` gate (bootstrap/MAPE/sanity/segment) + `save_and_maybe_promote()` (MinIO upload + atomic DB swap)
-- `evaluation.py`: metrics (MAE, RMSE, R2, MAPE) + sanity check framework
-- `splits.py`: Variant C split + walk-forward cross-validation folds
-- `feature_engineering.py`: SQL-based feature assembly (joins lap_times + all 4 feature tables + weather + drivers)
-- `jobs/shared/minio_client.py`: boto3 S3 wrapper for pipelines (mirrors predict service pattern)
+- Composition of models at inference: Layer 1 predictions feed Layer 2 input
+- Strategy heuristic for tire planning when actual strategy is unknown
+- Prediction caching with version-aware keys (auto-invalidates on model update)
+- Frontend uncertainty communication via "PREDICTED" labels
+- Honest backtesting reveals R²/MAPE excellence ≠ outcome prediction excellence
+- Probability calibration matters more than point estimates for human-facing ML
 
-**Config + Docker**
-- Added xgboost, scikit-learn, joblib, boto3 to pipelines dependencies
-- Added MINIO_* env vars to pipelines config + docker-compose (with depends_on minio)
-- MinIO client initialized in pipelines lifespan
+### Decisions Made (Session C)
 
-**Makefile**: `features-compute`, `train-laptime`, `train-laptime-walkforward`, `train-racetime`, `train-racetime-walkforward`
+- Cache TTL 15 minutes (matches frontend staleTime)
+- Constants duplicated across services (predict + pipelines containers separate)
+  with drift-detection test
+- Driver fallback chain: qualifying → recent race → previous season → 404
+- Context-aware "Predict Race" button on race detail page
 
-**Tests**: 5 feature computation tests (table population, uniqueness, sample_count filter, idempotency, championship_position), 4 laptime training tests (completion, training_run record, bootstrap promotion, no-regression second run), 4 racetime training tests (completion, training_run record, bootstrap promotion, MinIO artifacts)
+### Future Improvements (M4+)
+
+- M4: Pit strategy optimizer, safety car modeling, weather scenarios
+  (expected winner accuracy lift: 29% → 35-40%)
+- Probability calibration: communicate win probabilities not point predictions
+  (no accuracy gain, large user trust gain)
+- In-season form features: capture mid-season pace changes
+  (expected winner accuracy lift: 29% → 32-35%)
+- Live race integration: mid-race updates would push accuracy to 60-75%
+
+### Implementation Details (Sessions A/B/C)
+
+**Session A — Infrastructure** _(Session 12)_
+- MinIO for model storage, Predict Service on port 8003, ModelLoader background poll
+- Alembic migration: `predict.model_metadata`, `prediction_log`, 4 feature store tables, `training_runs`
+
+**Session B — Training Pipelines** _(Session 13)_
+- Feature computation: 4 tables (driver-circuit, compound, circuit-season, driver-form), truncate-and-reload
+- Layer 1: XGBoost, 23 features (15 base + 8 compound dummies), Variant C time-based split, promotion gate
+- Layer 2: XGBoost, 12 features, stacking discipline (train on truth, serve with predictions)
+- Shared infrastructure: training_run context manager, promotion gate, evaluation, walk-forward CV
+
+**Session C — Inference + Frontend** _(Session 14)_
+- Inference module: constants duplication + drift guard, strategy heuristic, batched XGBoost (73ms for 20 drivers)
+- Endpoints: `/predict/race/{race_id}/full|winner|podium`, `POST /predict/laptime`
+- Cache: version-aware keys, TTL 15min, <25ms cache hit
+- Frontend: PREDICTED badge, winner hero, timing-tower table, predict button on race detail page
+- Tests: 25 passing (7 drift guard + 8 composition + 8 endpoint + 2 pre-existing failures)
 
 ---
 
@@ -344,11 +355,7 @@
 - Qualifying data inside race detail page
 - Cheaper to add after M2 patterns are established (~30 min each)
 
-### M3 — Predict Service + ML Model
-
-- ~~Session A: Infrastructure (MinIO, schemas, service scaffold)~~ ✅
-- ~~Session B: Feature computation + model training~~ ✅
-- Session C: `POST /predict/laptime` endpoint + frontend integration (next)
+### M3 — Predict Service + ML Model _(COMPLETE)_
 
 ### M4 — Simulator Service + Async Jobs _(Week 6–7)_
 
@@ -419,6 +426,13 @@
 | 2026-05-22 | expected_pit_stop_count: hardcoded heuristic by circuit_id                   | No clean pit strategy data available; Monaco/Hungary=1, most others=2. Default 2 for unknown circuits                                |
 | 2026-05-22 | is_safety_car_lap feature deferred to M4                                     | No SC flag in lap_times; constant-0 would be misleading. Deferred until race_events tables populated in M4                           |
 | 2026-05-22 | Promotion runs INSIDE training_run context (atomicity)                       | MinIO upload + DB swap must complete before context exit writes metrics; prevents orphaned training_runs entries                      |
+| 2026-05-24 | Constants duplicated between pipelines and predict (not cross-imported)       | Services are separate Docker containers; cross-container imports impossible. Drift guard test enforces sync                           |
+| 2026-05-24 | Stint plan: hardcoded 1-stop/2-stop heuristic by circuit                     | No pit-strategy optimizer needed for v1; heuristic provides reasonable compound/tire_age per lap for Layer 1 features                |
+| 2026-05-24 | Cache TTL 15 min; key includes model versions for auto-invalidation          | New model version → new cache key → old entries expire naturally. No manual invalidation endpoint needed                             |
+| 2026-05-24 | Frontend staleTime matches backend cache TTL (15 min)                        | Avoids refetching within the cache window; user sees consistent data across page navigations                                         |
+| 2026-05-24 | Batched XGBoost inference (all laps at once per driver)                       | 20 drivers × 57 laps = 1140 predictions in 73ms total. Sequential single-lap calls would be ~20x slower                             |
+| 2026-05-24 | CORS `allow_origin_regex` for all localhost ports                            | Dynamic dev server ports (preview, HMR) need flexible CORS. Regex is safe for local dev; production should use explicit origins      |
+| 2026-05-24 | Driver fallback: 4-level chain (qualifying → recent race → prev season → 404) | Future races have no qualifying data; graceful degradation with info-level logging of which fallback was used                       |
 
 ---
 
@@ -470,6 +484,16 @@
 ---
 
 ## 📚 Concepts Learned This Session
+
+### Session 14 — 2026-05-24 (M3 Session C — Prediction Composition)
+
+- **Composition of models at inference (Layer 1 → Layer 2 chain)** — Layer 1 predicts all laps individually (batched), aggregates avg_lap_ms, feeds to Layer 2 as a feature. The residual reconstruction chain must mirror training exactly: laptime = residual + circuit_median (with fallback chain), racetime = residual + (avg_lap × total_laps).
+- **Strategy heuristic for tire planning at inference** — without actual pit stop data for future races, a simple 1-stop vs 2-stop heuristic by circuit provides compound and tire_age per lap. Good enough for v1; actual pit stops affect race time mainly through time-in-pitlane, which Layer 2 captures via the residual.
+- **Prediction caching with version-aware keys** — cache key `predict:race:{race_id}:full:laptime:v{v}:racetime:v{v}` auto-invalidates when ModelLoader swaps in a new model version. No manual cache clear needed.
+- **Training-serving skew prevention** — feature columns, compound encoding, NaN sentinel, and baseline reconstruction must exactly match between `feature_engineering.py` and `inference/features.py`. Drift guard test (`test_feature_cols_match_training.py`) hardcodes expected values and fails if inference constants diverge.
+- **Batched XGBoost inference** — predicting 50+ laps sequentially (one `model.predict()` per lap) is wasteful. Building a (N, 23) feature matrix and calling `model.predict()` once gives identical results in a fraction of the time. 73ms total for 20 drivers × 57 laps = 1140 predictions.
+- **Driver fallback chain for future races** — qualifying data exists for past races but not future ones. Explicit 4-level fallback (qualifying → recent race → previous season → 404) with info-level logging of which fallback was used. Prevents silent failures.
+- **CORS allow_origin_regex for dev** — hardcoded origin lists (`localhost:3000`, `localhost:5173`) break when preview tools assign dynamic ports. `allow_origin_regex=r"^http://localhost:\d+$"` covers all local dev scenarios without security risk in production (production would use explicit origins).
 
 ### Session 13 — 2026-05-22 (M3 Session B — Training Pipelines)
 

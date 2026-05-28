@@ -10,7 +10,7 @@ export default defineConfig({
     },
   },
   server: {
-    port: 3000,
+    port: parseInt(process.env.PORT || '3000'),
     proxy: {
       '/api': {
         target: process.env.VITE_STATS_API_URL ?? 'http://localhost:8001',
